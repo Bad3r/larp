@@ -108,6 +108,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the movie skipper when
+    // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
+    let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -183,12 +186,15 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
-        crate::hooks::ui_pool_for_resolution(
-            &hash,
-            image.base(),
-            matches!(console, Console::SeriesS),
-            res,
-        );
+        let series_s = matches!(console, Console::SeriesS);
+        if res == (3440, 1440) {
+            // SAFETY: the mapped image is live and no title thread has started.
+            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res)? };
+            let _ = larp_core::NATIVE_OUTPUT.set(res);
+            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+        } else {
+            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+        }
     }
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -447,6 +453,8 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: Bink imports of DLLs loaded later too.
+                let resolver = larp_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
