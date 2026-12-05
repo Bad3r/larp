@@ -87,7 +87,7 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
 When running under Wine/Proton via [linux/run.sh](../linux/run.sh), `larp.exe` reads DualSense and DualShock 4 controllers directly from `Z:\dev\hidrawN` (`LARP_SONY_PAD=1` by default) to prevent SDL/XInput conflicts while keeping rumble, lightbar, adaptive triggers, 4-channel 48 kHz USB audio haptics, and the DualSense internal speaker synchronized:
 - **`LARP_SONY_PAD=0`**: fall back to SDL3/XInput instead of direct `hidraw`.
 - **`LARP_HAPTICS_GAIN_DB=8.0` / `LARP_DUALSENSE_RUMBLE=0|1`**: tune 4-channel USB audio haptics or toggle HID rumble motors.
-- **`LARP_SPEAKER=0|1` / `LARP_SPEAKER_GAIN_DB=10` / `LARP_SPEAKER_SCANNER=0|1`**: route controller-speaker audio (phone, GPS, cop radio) to the DualSense USB speaker and adjust gain live in `F10`.
+- **`LARP_SPEAKER=0|1` / `LARP_SPEAKER_GAIN_DB=10` / `LARP_SPEAKER_SCANNER=0|1`**: route controller-speaker audio (phone, GPS, cop radio) to the DualSense USB speaker and adjust gain live in `F10`. The DualSense must be on USB when the game starts; otherwise that audio stays on the main output.
 - **`LARP_DUALSENSE_ICONS_PATH=<dir>`**: point to a folder containing `platform.ttpf` and/or `platform_ps5.input_icons.gfx` for full controller artwork/icon replacement.
 - **`SDL_JOYSTICK_DISABLE_UDEV=1`**: automatically exported by `linux/run.sh` inside `unshare` netns so controllers woken or plugged in mid-game stay visible. See [docs/linux.md](linux.md) for setup details.
 
