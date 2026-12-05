@@ -12,21 +12,30 @@ larp_load_config "$REPO_ROOT"
 CHECK_ONLY=0
 SKIP_D3DCOMPILER=0
 FORCE_D3DCOMPILER=0
+ACCEPT_D3DCOMPILER_LICENSE="${D3DCOMPILER_ACCEPT_LICENSE:-0}"
+D3DCOMPILER_PATH_ARG="${D3DCOMPILER_47:-}"
 DLSS_SOURCE_ARG=""
+
+D3DCOMPILER_VERSION="${D3DCOMPILER_VERSION:-10.0.26100.7705}"
+D3DCOMPILER_SHA256="${D3DCOMPILER_SHA256:-ff455660bee071a744715a9665666fa29c07681579d3d815959a9eec5a556424}"
+D3DCOMPILER_URL="${D3DCOMPILER_URL:-https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/$D3DCOMPILER_VERSION/microsoft.windows.sdk.cpp.$D3DCOMPILER_VERSION.nupkg}"
 
 usage() {
   cat <<'EOF'
 Usage: linux/setup.sh [options]
 
-Prepare runtime directories, Proton prefix, native d3dcompiler_47.dll (for ray tracing),
+Prepare runtime directories, Proton prefix, native d3dcompiler_47.dll (for host ray tracing),
 and optional NVIDIA DLSS symlinks outside the larp repository.
 
 Options:
-  --check              Check current Linux setup status without modifying anything
-  --dlss-dir <dir>     Copy/symlink user-provided nvngx_dlss.dll from <dir>
-  --skip-d3dcompiler   Skip winetricks installation of native d3dcompiler_47.dll
-  --force-d3dcompiler  Reinstall native d3dcompiler_47.dll via winetricks even if present
-  -h, --help           Show this help message
+  --check                        Check current Linux setup status without modifying anything
+  --dlss-dir <dir>               Copy/symlink user-provided nvngx_dlss.dll from <dir>
+  --d3dcompiler <path>           Install a user-provided 64-bit native d3dcompiler_47.dll
+  --accept-d3dcompiler-license   Accept the Microsoft Windows SDK license (https://aka.ms/WinSDKLicenseURL)
+                                 and extract x64 d3dcompiler_47.dll from the pinned NuGet package
+  --skip-d3dcompiler             Skip installation of native d3dcompiler_47.dll
+  --force-d3dcompiler            Reinstall native d3dcompiler_47.dll even if already present
+  -h, --help                     Show this help message
 EOF
 }
 
@@ -44,6 +53,18 @@ while [[ $# -gt 0 ]]; do
       fi
       DLSS_SOURCE_ARG="$2"
       shift 2
+      ;;
+    --d3dcompiler)
+      if [[ $# -lt 2 ]]; then
+        printf 'error: --d3dcompiler requires a file path argument.\n' >&2
+        exit 1
+      fi
+      D3DCOMPILER_PATH_ARG="$2"
+      shift 2
+      ;;
+    --accept-d3dcompiler-license)
+      ACCEPT_D3DCOMPILER_LICENSE=1
+      shift
       ;;
     --skip-d3dcompiler)
       SKIP_D3DCOMPILER=1
@@ -65,28 +86,125 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+CLEANUP=()
+cleanup() {
+  if [[ "${#CLEANUP[@]}" -gt 0 ]]; then
+    rm -rf -- "${CLEANUP[@]}"
+  fi
+}
+trap cleanup EXIT
+
+extract_tool() {
+  if command -v unzip >/dev/null 2>&1; then
+    printf 'unzip\n'
+  elif command -v bsdtar >/dev/null 2>&1; then
+    printf 'bsdtar\n'
+  elif command -v python3 >/dev/null 2>&1; then
+    printf 'python3\n'
+  else
+    return 1
+  fi
+}
+
+download_pinned() {
+  local url="$1" out="$2" want="$3" part actual
+  part="${out}.part.$$"
+  CLEANUP+=("$part")
+  rm -f "$part"
+  mkdir -p "$(dirname "$out")"
+
+  if [[ ! -f "$out" ]] || [[ "$(larp_sha256_of "$out" 2>/dev/null || true)" != "$want" ]]; then
+    printf 'Downloading %s...\n' "$url" >&2
+    if command -v curl >/dev/null 2>&1; then
+      curl -fL --retry 3 --connect-timeout 20 -o "$part" "$url" || { rm -f "$part"; return 1; }
+    elif command -v wget >/dev/null 2>&1; then
+      wget -O "$part" "$url" || { rm -f "$part"; return 1; }
+    else
+      printf 'error: curl or wget is required to download %s\n' "$url" >&2
+      return 1
+    fi
+    mv -f "$part" "$out"
+  fi
+
+  actual="$(larp_sha256_of "$out" 2>/dev/null || true)"
+  if [[ "$actual" != "$want" ]]; then
+    rm -f "$out"
+    printf 'error: SHA-256 mismatch for %s (expected %s, got %s)\n' "$url" "$want" "${actual:-none}" >&2
+    return 1
+  fi
+}
+
+fetch_nuget_d3dcompiler() {
+  local cache_dir="$LARP_LINUX_CACHE/d3dcompiler"
+  local archive="$cache_dir/microsoft.windows.sdk.cpp.$D3DCOMPILER_VERSION.nupkg"
+  local cached_dll="$cache_dir/d3dcompiler_47.dll"
+  local stamp="$cache_dir/d3dcompiler_47.dll.sha256"
+  local member="c/Redist/D3D/x64/d3dcompiler_47.dll"
+  local tmp="${cached_dll}.part.$$"
+  local ok=0
+
+  if larp_is_pe64 "$cached_dll" && ! larp_is_wine_builtin "$cached_dll" \
+      && [[ "$(cat "$stamp" 2>/dev/null || true)" == "$D3DCOMPILER_SHA256" ]]; then
+    printf '%s\n' "$cached_dll"
+    return 0
+  fi
+
+  if [[ "$ACCEPT_D3DCOMPILER_LICENSE" != "1" ]]; then
+    return 1
+  fi
+
+  download_pinned "$D3DCOMPILER_URL" "$archive" "$D3DCOMPILER_SHA256" || return 1
+
+  mkdir -p "$cache_dir"
+  CLEANUP+=("$tmp")
+  rm -f "$tmp"
+
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -p "$archive" "$member" > "$tmp" 2>/dev/null && ok=1
+  elif command -v bsdtar >/dev/null 2>&1; then
+    bsdtar -xOf "$archive" "$member" > "$tmp" 2>/dev/null && ok=1
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' \
+      "$archive" "$member" > "$tmp" 2>/dev/null && ok=1
+  else
+    printf 'error: unzip, bsdtar, or python3 is required to extract %s\n' "$member" >&2
+    return 1
+  fi
+
+  if [[ "$ok" -ne 1 ]] || ! larp_is_pe64 "$tmp" || larp_is_wine_builtin "$tmp"; then
+    rm -f "$tmp"
+    printf 'error: failed to extract 64-bit PE %s from %s\n' "$member" "$archive" >&2
+    return 1
+  fi
+
+  mv -f "$tmp" "$cached_dll"
+  printf '%s\n' "$D3DCOMPILER_SHA256" > "$stamp"
+  printf '%s\n' "$cached_dll"
+}
+
 GPU_VENDOR="$(larp_detect_gpu)"
 PROTON_DIR="$(larp_find_proton || true)"
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   printf 'larp Linux setup check\n'
-  printf '  repo:        %s\n' "$REPO_ROOT"
-  printf '  data dir:    %s\n' "$LARP_LINUX_DATA"
-  printf '  cache dir:   %s\n' "$LARP_LINUX_CACHE"
-  printf '  wineprefix:  %s\n' "$WINEPREFIX"
-  printf '  gpu:         %s\n' "$GPU_VENDOR"
-  printf '  proton:      %s\n' "${PROTON_DIR:-MISSING}"
-  printf '  umu-run:     %s\n' "$(command -v umu-run || echo MISSING)"
-  printf '  winetricks:  %s\n' "$(command -v winetricks || echo MISSING)"
+  printf '  repo:          %s\n' "$REPO_ROOT"
+  printf '  data dir:      %s\n' "$LARP_LINUX_DATA"
+  printf '  cache dir:     %s\n' "$LARP_LINUX_CACHE"
+  printf '  wineprefix:    %s\n' "$WINEPREFIX"
+  printf '  gpu:           %s\n' "$GPU_VENDOR"
+  printf '  proton:        %s\n' "${PROTON_DIR:-MISSING}"
+  printf '  umu-run:       %s\n' "$(command -v umu-run || echo MISSING)"
+  printf '  unshare:       %s\n' "$(command -v unshare || echo MISSING)"
+  printf '  unzip/python3: %s\n' "$(extract_tool || echo MISSING)"
   if [[ -f "$WINEPREFIX/pfx/system.reg" ]]; then
-    printf '  prefix init: yes\n'
+    printf '  prefix init:   yes\n'
   else
-    printf '  prefix init: no\n'
+    printf '  prefix init:   no\n'
   fi
   if larp_has_native_d3dcompiler; then
-    printf '  d3dcompiler: native Microsoft d3dcompiler_47.dll installed\n'
+    printf '  d3dcompiler:   native x64 Microsoft d3dcompiler_47.dll installed\n'
   else
-    printf '  d3dcompiler: missing or Wine builtin (host ray tracing disabled)\n'
+    printf '  d3dcompiler:   missing or Wine builtin (host ray tracing disabled)\n'
   fi
   if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     for dll in nvngx_dlss.dll nvngx_dlssg.dll nvngx_dlssd.dll; do
@@ -104,8 +222,13 @@ missing_tools=()
 if ! command -v umu-run >/dev/null 2>&1; then
   missing_tools+=(umu-run)
 fi
-if [[ "$SKIP_D3DCOMPILER" -eq 0 ]] && ! command -v winetricks >/dev/null 2>&1; then
-  missing_tools+=(winetricks)
+if [[ "$SKIP_D3DCOMPILER" -eq 0 && "$ACCEPT_D3DCOMPILER_LICENSE" == "1" ]]; then
+  if ! extract_tool >/dev/null 2>&1; then
+    missing_tools+=(unzip)
+  fi
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    missing_tools+=(curl)
+  fi
 fi
 
 if [[ "${#missing_tools[@]}" -gt 0 ]]; then
@@ -123,8 +246,10 @@ fi
 
 mkdir -p \
   "$LARP_LINUX_DATA/data" \
+  "$LARP_LINUX_DATA/logs" \
   "$LARP_LINUX_DLSS_DIR" \
   "$WINEPREFIX" \
+  "$LARP_LINUX_CACHE/d3dcompiler" \
   "$LARP_LINUX_CACHE/gl-shader-cache" \
   "$LARP_LINUX_CACHE/dstorage" \
   "$LARP_LINUX_CACHE/images" \
@@ -145,11 +270,49 @@ if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
 fi
 
 if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
-  if [[ "$FORCE_D3DCOMPILER" -eq 1 ]] || ! larp_has_native_d3dcompiler; then
-    printf 'Installing native Microsoft d3dcompiler_47.dll into %s/pfx (for host ray tracing)...\n' "$WINEPREFIX"
-    WINEPREFIX="$WINEPREFIX/pfx" winetricks -q d3dcompiler_47
+  SYS32="$(larp_wine_system32_dir)"
+  PREFIX_D3DCOMPILER="$SYS32/d3dcompiler_47.dll"
+  SAVED_D3DCOMPILER="$SYS32/d3dcompiler_47.dll.larp-saved"
+  MANAGED_D3DCOMPILER="$WINEPREFIX/.larp-managed-d3dcompiler"
+  NATIVE_SRC=""
+
+  if [[ -n "$D3DCOMPILER_PATH_ARG" ]]; then
+    if ! larp_is_pe64 "$D3DCOMPILER_PATH_ARG" || larp_is_wine_builtin "$D3DCOMPILER_PATH_ARG"; then
+      printf 'error: %s is not a native 64-bit Windows d3dcompiler_47.dll.\n' "$D3DCOMPILER_PATH_ARG" >&2
+      exit 1
+    fi
+    NATIVE_SRC="$(larp_abspath "$D3DCOMPILER_PATH_ARG")"
+  elif [[ "$FORCE_D3DCOMPILER" -eq 0 ]] && larp_has_native_d3dcompiler; then
+    printf 'Native d3dcompiler_47.dll already present in %s.\n' "$SYS32"
   else
-    printf 'Native d3dcompiler_47.dll already present in %s/pfx.\n' "$WINEPREFIX"
+    NATIVE_SRC="$(fetch_nuget_d3dcompiler || true)"
+    if [[ -z "$NATIVE_SRC" ]]; then
+      cat <<EOF
+note: native Microsoft d3dcompiler_47.dll is not installed in $SYS32.
+Wine's builtin d3dcompiler_47 disables host ray tracing in larp.exe.
+To extract the x64 DLL from Microsoft.Windows.SDK.CPP ($D3DCOMPILER_VERSION), read:
+  https://aka.ms/WinSDKLicenseURL
+Then re-run with:
+  D3DCOMPILER_ACCEPT_LICENSE=1 linux/setup.sh
+Or provide your own x64 copy:
+  linux/setup.sh --d3dcompiler /path/to/d3dcompiler_47.dll
+EOF
+    fi
+  fi
+
+  if [[ -n "$NATIVE_SRC" ]]; then
+    if [[ ! -f "$NATIVE_SRC" ]] || ! larp_is_pe64 "$NATIVE_SRC" || larp_is_wine_builtin "$NATIVE_SRC"; then
+      printf 'error: %s is not a valid native x64 d3dcompiler_47.dll.\n' "$NATIVE_SRC" >&2
+      exit 1
+    fi
+    if [[ ! -f "$MANAGED_D3DCOMPILER" && ! -e "$SAVED_D3DCOMPILER" && -f "$PREFIX_D3DCOMPILER" && ! -L "$PREFIX_D3DCOMPILER" ]]; then
+      if ! cmp -s "$NATIVE_SRC" "$PREFIX_D3DCOMPILER"; then
+        mv -f "$PREFIX_D3DCOMPILER" "$SAVED_D3DCOMPILER"
+      fi
+    fi
+    larp_install_if_changed "$NATIVE_SRC" "$PREFIX_D3DCOMPILER" 1
+    : > "$MANAGED_D3DCOMPILER"
+    printf 'Installed native x64 d3dcompiler_47.dll into %s.\n' "$PREFIX_D3DCOMPILER"
   fi
 fi
 
