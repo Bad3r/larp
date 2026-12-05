@@ -863,3 +863,90 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{create_file2_flags, is_read_only_open};
+    use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_ALWAYS, CREATEFILE2_EXTENDED_PARAMETERS, DELETE, FILE_APPEND_DATA,
+        FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
+        FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, TRUNCATE_EXISTING, WRITE_DAC,
+    };
+
+    /// winnt.h; windows-sys has it only under `Win32_System_SystemServices`.
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+
+    #[test]
+    fn read_opens_of_existing_files_are_read_only() {
+        for access in [
+            GENERIC_READ,
+            FILE_GENERIC_READ,
+            FILE_READ_ATTRIBUTES,
+            READ_CONTROL | SYNCHRONIZE,
+            0,
+        ] {
+            assert!(is_read_only_open(access, OPEN_EXISTING, 0), "{access:#x}");
+        }
+        // Flags that do not write keep the open read-only.
+        assert!(is_read_only_open(
+            GENERIC_READ,
+            OPEN_EXISTING,
+            FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED
+        ));
+    }
+
+    #[test]
+    fn any_write_right_is_not_read_only() {
+        for access in [
+            GENERIC_WRITE,
+            GENERIC_ALL,
+            MAXIMUM_ALLOWED,
+            DELETE,
+            WRITE_DAC,
+            FILE_WRITE_DATA,
+            FILE_APPEND_DATA,
+            FILE_WRITE_ATTRIBUTES,
+        ] {
+            assert!(
+                !is_read_only_open(GENERIC_READ | access, OPEN_EXISTING, 0),
+                "{access:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn creating_truncating_or_deleting_is_not_read_only() {
+        for disposition in [CREATE_ALWAYS, OPEN_ALWAYS, TRUNCATE_EXISTING] {
+            assert!(
+                !is_read_only_open(GENERIC_READ, disposition, 0),
+                "{disposition}"
+            );
+        }
+        assert!(!is_read_only_open(
+            GENERIC_READ,
+            OPEN_EXISTING,
+            FILE_FLAG_DELETE_ON_CLOSE
+        ));
+    }
+
+    #[test]
+    fn create_file2_flags_reads_dw_file_flags() {
+        assert_eq!(create_file2_flags(std::ptr::null()), 0);
+        let mut params = CREATEFILE2_EXTENDED_PARAMETERS {
+            dwSize: size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() as u32,
+            dwFileAttributes: 0x80,
+            dwFileFlags: FILE_FLAG_DELETE_ON_CLOSE,
+            dwSecurityQosFlags: 0,
+            lpSecurityAttributes: std::ptr::null_mut(),
+            hTemplateFile: std::ptr::null_mut(),
+        };
+        let at = (&raw const params).cast();
+        assert_eq!(create_file2_flags(at), FILE_FLAG_DELETE_ON_CLOSE);
+        // A size too small to hold dwFileFlags: no flags.
+        params.dwSize = 8;
+        let at = (&raw const params).cast();
+        assert_eq!(create_file2_flags(at), 0);
+    }
+}
