@@ -41,6 +41,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_SPEAKER_GAIN_DB` | float (dB) | `10` | DualSense speaker gain in dB (also live in `F10` -> `Controller speaker volume`). |
 | `LARP_SPEAKER_SCANNER` | `0`, `1` | `0` | Set `1` to mirror police scanner audio onto the DualSense speaker. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs decoded trigger/lightbar effect events from the title and each change of a trigger's effect. |
+| `LARP_DUALSENSE_ICONS` | `auto`, `0`, `1` | `auto` | PlayStation icons: `auto` only when a DualSense or DualShock 4 is connected when the title first loads them, `1` always, `0` never. |
 | `LARP_DUALSENSE_ICONS_PATH` | `<dir>` | `$LARP_LINUX_DATA/data/dualsense-icons` | Directory containing user-supplied `platform.ttpf` and/or `platform_ps5.input_icons.gfx`. |
 | `LARP_CONTROLS_INI` | `<path>` | `<larp>\controls.ini` | Explicit path to a custom `controls.ini` keybind file. |
 
