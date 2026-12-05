@@ -126,9 +126,11 @@ fn phone_photo_enabled() -> bool {
     })
 }
 
-/// Whether a live title `Resource` is the phone-camera photo render target:
-/// 960x536, 1 mip, 1 slice, single-sample, ALLOW_RENDER_TARGET, linear RGBA8
-/// texture backed by title memory that the CPU reads to encode gallery JPEGs.
+/// Whether a live title `Resource` has the phone-camera photo render
+/// target's shape: 960x536, 1 mip, 1 slice, single-sample,
+/// ALLOW_RENDER_TARGET, RGBA8 texture backed by title memory that the CPU
+/// reads to encode gallery JPEGs. Only field compares: this runs on every GPU
+/// write of every texture, so the layout is left to [`is_linear`].
 fn phone_photo_desc(this: crate::object::This) -> Option<(*const u8, crate::resource::ResourceDesc)> {
     const TEXTURE_2D: u32 = 3;
     const RENDER_TARGET: u32 = 0x1;
@@ -150,10 +152,14 @@ fn phone_photo_desc(this: crate::object::This) -> Option<(*const u8, crate::reso
     {
         return None;
     }
-    let linear = crate::resource::texture_layout(&desc)
+    Some((ptr, desc))
+}
+
+/// Whether a texture's first plane is linear (not tiled) in title memory.
+fn is_linear(desc: &crate::resource::ResourceDesc) -> bool {
+    crate::resource::texture_layout(desc)
         .and_then(|t| t.planes.first().map(|p| p.layout.desc.swizzle.0 == 0))
-        .unwrap_or(false);
-    linear.then_some((ptr, desc))
+        .unwrap_or(false)
 }
 
 const MAX_PHOTO_POOL: usize = 4;
@@ -424,7 +430,7 @@ pub(crate) fn note_phone_photo(this: crate::object::This, copy: &Arc<HostTexture
         return;
     };
     let resource = this as usize;
-    if kept().by_resource.contains_key(&resource) {
+    if kept().by_resource.contains_key(&resource) || !is_linear(&desc) {
         return;
     }
     let Some(host) = crate::host::host() else {
