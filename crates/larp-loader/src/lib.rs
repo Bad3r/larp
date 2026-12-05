@@ -24,13 +24,17 @@
 mod console_insn;
 mod crash;
 mod detour;
+pub mod haptics;
 mod hooks;
+mod pad_audio;
+pub mod pad_effects;
 pub mod prepare;
 mod after;
 pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
+pub mod sony_pad;
 mod stacks;
 mod threads;
 mod thunks;

@@ -175,7 +175,9 @@ pub fn run(
                 }
             }
         }
-        larp_hle::modules::gameinput::install_dualsense_triggers();
+        if !larp_loader::sony_pad::enabled() {
+            larp_hle::modules::gameinput::install_dualsense_triggers();
+        }
     }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
@@ -258,6 +260,15 @@ pub fn run(
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // Native Sony PlayStation (DualSense & DualShock 4) effects and haptics hooks.
+    let _sony_pad_guard = SonyPadGuard;
+    let sony_hooks_known = larp_game::hooks::hooks(&hash).is_some();
+    // SAFETY: image is mapped and no title code has run yet.
+    unsafe {
+        let image_size = image.info().size_of_image as usize;
+        larp_loader::pad_effects::install(sony_hooks_known, image.base(), image_size);
+        larp_loader::haptics::install(sony_hooks_known, image.base(), image_size);
+    }
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
@@ -335,6 +346,16 @@ mod pipeline_residency_tests {
         assert!(keep_graphics_pipelines(Some(OsStr::new("1")), Some("off")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("invalid")), Some("on")));
+    }
+}
+
+/// Resets any active Sony controller's light bar, adaptive triggers, and rumble
+/// whenever the title run ends (normal exit, error, or unwind).
+struct SonyPadGuard;
+
+impl Drop for SonyPadGuard {
+    fn drop(&mut self) {
+        larp_loader::sony_pad::shutdown();
     }
 }
 
