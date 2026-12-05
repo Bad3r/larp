@@ -32,7 +32,7 @@ Choose whichever workflow you prefer:
 
 - **`devenv`**: run `devenv shell` in the repository root, or invoke the bundled commands (`larp-build`, `larp-setup`, `larp-run`, `larp-check`).
 - **`direnv`**: run `direnv allow` once so entering the repository directory loads `devenv` automatically (falling back to `use flake` when `devenv` is not installed).
-- **`nix develop` / scripts directly**: the scripts under `linux/` automatically enter `nix develop` when `nix` is installed and any tool is missing (set `LARP_NO_NIX_AUTO=1` to disable).
+- **`nix develop` / scripts directly**: scripts under `linux/` do not invoke `nix develop` automatically by default; run `nix develop "path:."` explicitly or set `LARP_NIX_AUTO=1` to opt in.
 
 ### Arch / Fedora / Debian & Ubuntu
 
