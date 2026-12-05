@@ -11,6 +11,7 @@ larp_load_config "$REPO_ROOT"
 
 DRY_RUN=0
 RUN_SETUP=0
+REBUILD=0
 NO_TAIL=0
 PRINT_ENV=0
 NO_NETNS="${LARP_NO_NETNS:-0}"
@@ -27,6 +28,7 @@ Launch an Xbox Series title via larp.exe inside Proton (umu-run).
 Options:
   --dry-run                Prepare without passing --execute to larp.exe
   --setup                  Run linux/setup.sh before launching
+  --rebuild                Build larp.exe from this checkout (linux/build.sh) first, then run it
   --profile <name>         Binary profile: release (default), diag, or tracy
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
   --no-netns               Run in host network namespace instead of unshare --net
@@ -45,6 +47,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --setup)
       RUN_SETUP=1
+      shift
+      ;;
+    --rebuild)
+      REBUILD=1
       shift
       ;;
     --profile)
@@ -146,10 +152,58 @@ GAME_EXE="$(larp_abspath "$GAME_EXE")"
 GAME_DIR="$(dirname "$GAME_EXE")"
 
 LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe"
+BUILD_HINT="$SCRIPT_DIR/build.sh$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")"
+if [[ "$REBUILD" -eq 1 && "$PRINT_ENV" -eq 0 ]]; then
+  BUILD_ARGS=()
+  [[ "$PROFILE" == "release" ]] || BUILD_ARGS+=("--$PROFILE")
+  "$SCRIPT_DIR/build.sh" "${BUILD_ARGS[@]}"
+fi
 if [[ ! -f "$LARP_EXE" ]]; then
   printf 'error: larp.exe not found at %s\n' "$LARP_EXE" >&2
-  printf 'Build it first with: %s/build.sh%s\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
+  printf 'Build it first with: %s (or pass --rebuild)\n' "$BUILD_HINT" >&2
   exit 1
+fi
+
+# Which build runs. larp.exe carries the commit it was built from, with -dirty after it when
+# the source differed from that commit (apps/larp/src/stamp.rs); the launcher reads it out of
+# the file and says when larp.exe is not the build of this checkout.
+# SOURCE_PATHS is what counts as source, as SOURCE in apps/larp/build.rs.
+SOURCE_PATHS=(apps crates shaders Cargo.toml Cargo.lock rust-toolchain.toml .cargo)
+EXE_STAMP="$(LC_ALL=C grep -a -o -m 1 'larp-build-stamp:[0-9a-f]\{40\}\(-dirty\)\{0,1\};' -- "$LARP_EXE" 2>/dev/null | head -n 1 || true)"
+EXE_STAMP="${EXE_STAMP#larp-build-stamp:}"
+EXE_STAMP="${EXE_STAMP%;}"
+EXE_COMMIT="${EXE_STAMP%-dirty}"
+EXE_BUILD="unknown"
+if [[ -n "$EXE_STAMP" ]]; then
+  EXE_BUILD="${EXE_COMMIT:0:7}${EXE_STAMP#"$EXE_COMMIT"}"
+fi
+STALE_WARNING=""
+if command -v git >/dev/null 2>&1 \
+    && SRC_TOP="$(git -C "$REPO_ROOT" rev-parse --show-toplevel 2>/dev/null)" && [[ "$SRC_TOP" -ef "$REPO_ROOT" ]] \
+    && SRC_COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null)"; then
+  SRC_CHANGED="$(git -C "$REPO_ROOT" --no-optional-locks status --porcelain --untracked-files=normal -- "${SOURCE_PATHS[@]}" 2>/dev/null | head -n 1 || true)"
+  STALE=""
+  STALE_ADVICE="Run $BUILD_HINT, or pass --rebuild, to build this checkout"
+  if [[ -z "$EXE_STAMP" ]]; then
+    STALE="does not say which commit it was built from, so it may not be a build of this checkout (at ${SRC_COMMIT:0:7})"
+  elif [[ "$EXE_COMMIT" != "$SRC_COMMIT" ]]; then
+    APART=""
+    if git -C "$REPO_ROOT" merge-base --is-ancestor "$EXE_COMMIT" "$SRC_COMMIT" 2>/dev/null; then
+      APART=", $(git -C "$REPO_ROOT" rev-list --count "$EXE_COMMIT..$SRC_COMMIT") commits later"
+    elif git -C "$REPO_ROOT" merge-base --is-ancestor "$SRC_COMMIT" "$EXE_COMMIT" 2>/dev/null; then
+      APART=", $(git -C "$REPO_ROOT" rev-list --count "$SRC_COMMIT..$EXE_COMMIT") commits earlier"
+      STALE_ADVICE="larp.exe is the newer of the two; a rebuild would go back to this checkout's source"
+    fi
+    STALE="was built from commit ${EXE_COMMIT:0:7}, and this checkout is at ${SRC_COMMIT:0:7}$APART"
+  elif [[ "$EXE_STAMP" == "$EXE_COMMIT" && -n "$SRC_CHANGED" ]]; then
+    STALE="was built from commit ${EXE_COMMIT:0:7} as committed, and this checkout has uncommitted source changes"
+  elif [[ "$EXE_STAMP" != "$EXE_COMMIT" && -z "$SRC_CHANGED" ]]; then
+    STALE="was built with uncommitted changes that this checkout (at ${SRC_COMMIT:0:7}) does not have"
+  fi
+  if [[ -n "$STALE" ]]; then
+    STALE_WARNING="warning: $LARP_EXE $STALE. $STALE_ADVICE."
+    printf '%s\n' "$STALE_WARNING" >&2
+  fi
 fi
 
 PROTON_DIR="$(larp_find_proton || true)"
@@ -621,7 +675,8 @@ fi
   printf '[launcher] gpu=%s netns=%s sdl_disable_udev=%s\n' "$GPU_VENDOR" "$NETNS_MODE" "${SDL_JOYSTICK_DISABLE_UDEV:-unset}"
   printf '[launcher] vkd3d_config=%s winedlloverrides=%s glibc_tunables=%s disable_lsfgvk=%s\n' \
     "${VKD3D_CONFIG:-unset}" "${WINEDLLOVERRIDES:-unset}" "$GLIBC_TUNABLES" "$DISABLE_LSFGVK"
-  printf '[launcher] larp_exe=%s\n' "$LARP_EXE"
+  printf '[launcher] larp_exe=%s build=%s\n' "$LARP_EXE" "$EXE_BUILD"
+  if [[ -n "$STALE_WARNING" ]]; then printf '[launcher] %s\n' "$STALE_WARNING"; fi
   printf '[launcher] game_exe=%s\n' "$GAME_EXE"
 } >> "$ACTUAL_LOG"
 
@@ -708,8 +763,8 @@ if [[ "$FINAL_RC" -ne 0 ]]; then
     elif grep -qE 'libvkd3d-1\.dll' <<< "$RUN_LOG"; then
       printf -- '----------------------------------------------------------------\n'
       printf 'Hint: Crash inside libvkd3d-1.dll. Ensure DXVK dxgi is active (WINEDLLOVERRIDES="dxgi=n,b;d3dcompiler_47=n,b").\n'
-    elif [[ "$NETNS_MODE" == "isolated" && "$ELAPSED" -lt 10 ]] && ! grep -qE '^build[[:space:]]' <<< "$RUN_LOG"; then
-      # larp.exe prints its "build" line first. Without one, Wine did not get it running,
+    elif [[ "$NETNS_MODE" == "isolated" && "$ELAPSED" -lt 10 ]] && ! grep -qE '^(larp|build)[[:space:]]' <<< "$RUN_LOG"; then
+      # larp.exe prints its "larp" and "build" lines first. Without them, Wine did not get it running,
       # which the namespace can cause; a crash after that line is not the namespace's.
       printf -- '----------------------------------------------------------------\n'
       printf 'Hint: larp.exe did not start. If Wine fails inside the network namespace here, run linux/setup.sh, or retry once with --no-netns (or LARP_NO_NETNS=1) to check. That turns network isolation off, so do not keep it set.\n'
