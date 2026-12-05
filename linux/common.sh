@@ -129,6 +129,16 @@ larp_load_config() {
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
 
+# Steam's numbered Proton releases, newest version first, then the named
+# builds (Hotfix and the like). Plain sort -r puts 9.0 before 10.0.
+larp_sort_proton_dirs() {
+  local -a dirs=()
+  mapfile -t dirs
+  [[ "${#dirs[@]}" -gt 0 ]] || return 0
+  printf '%s\n' "${dirs[@]}" | grep -E '/Proton [0-9]' | sort -rV || true
+  printf '%s\n' "${dirs[@]}" | grep -Ev '/Proton [0-9]' | sort -r || true
+}
+
 larp_find_proton() {
   if [[ -n "${PROTONPATH:-}" ]]; then
     if [[ -f "$PROTONPATH/proton" ]]; then
@@ -161,14 +171,14 @@ larp_find_proton() {
         printf '%s\n' "$cand"
         return 0
       fi
-    done < <(compgen -G "$root/steamapps/common/Proton *" 2>/dev/null | sort -r)
+    done < <(larp_sort_proton_dirs < <(compgen -G "$root/steamapps/common/Proton *" 2>/dev/null))
 
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
         printf '%s\n' "$cand"
         return 0
       fi
-    done < <(compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null | sort -r)
+    done < <(compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null | sort -rV)
   done
 
   return 1
