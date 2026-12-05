@@ -12010,6 +12010,7 @@ impl HostList {
         }
         if crate::copyback::writes(legal) {
             self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+            crate::copyback::buffers::note_phone_photo(resource, copy);
             // Diagnostics: a GPU writer of a texture whose lock writes go
             // into its host copy (`crate::texevents` `lock_written`).
             #[cfg(feature = "diagnostics")]
