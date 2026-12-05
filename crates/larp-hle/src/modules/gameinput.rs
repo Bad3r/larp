@@ -31,6 +31,7 @@ mod playstation;
 mod ps5_trigger;
 mod script;
 mod sdl;
+mod sony_hid;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
@@ -142,6 +143,7 @@ pub fn shutdown() {
         playstation::stop_rumble();
         host::stop_xinput_rumble();
     }
+    larp_loader::sony_pad::shutdown();
 }
 
 #[cfg(windows)]
@@ -1265,7 +1267,7 @@ fn no_sdl_note_names_the_hid_pads_only_when_they_are_read() {
     assert!(off.ends_with(": SDL3.dll not loaded from X"));
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(sony_hid::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;
