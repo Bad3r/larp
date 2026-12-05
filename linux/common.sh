@@ -55,7 +55,18 @@ larp_load_config() {
       saved_names+=("$var")
       saved_vals["$var"]="${!var}"
     fi
-  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID)
+  done < <(
+    compgen -e LARP_ || true
+    printf '%s\n' \
+      WINEPREFIX PROTONPATH GAMEID \
+      D3DCOMPILER_47 D3DCOMPILER_ACCEPT_LICENSE D3DCOMPILER_VERSION D3DCOMPILER_SHA256 D3DCOMPILER_URL \
+      SDL_JOYSTICK_DISABLE_UDEV VKD3D_CONFIG VKD3D_FORCE_WAVE32 GLIBC_TUNABLES DISABLE_LSFGVK WINEDLLOVERRIDES \
+      SONY_PAD DUALSENSE_RUMBLE HAPTICS_GAIN_DB HAPTICS_LOG \
+      SPEAKER SPEAKER_GAIN_DB SPEAKER_SCANNER PAD_EFFECTS_LOG \
+      DUALSENSE_ICONS_PATH PHONE_PHOTO_BACK \
+      DSP_PASS DSP_PASS_GAIN DSP_PASS_MAX_IR DSP_PHONE DSP_LOG \
+      FRAME_RATE SHADER_OPT MESH_EDGE_FLAGS
+  )
 
   if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
     local allexport_was=0
@@ -180,16 +191,58 @@ larp_wine_system32_dir() {
   printf '%s/pfx/drive_c/windows/system32\n' "$WINEPREFIX"
 }
 
-larp_has_native_d3dcompiler() {
-  local dll size
-  dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
-  [[ -f "$dll" ]] || return 1
-  if command -v stat >/dev/null 2>&1; then
-    size="$(stat -c '%s' "$dll" 2>/dev/null || echo 0)"
+larp_is_pe64() {
+  local f="$1" mz off machine
+  [[ -f "$f" ]] || return 1
+  mz="$(od -An -tx2 -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [[ "$mz" == "5a4d" ]] || return 1
+  off="$(od -An -tu4 -j60 -N4 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [[ "$off" =~ ^[0-9]+$ ]] || return 1
+  [[ "$(od -An -tx1 -j"$off" -N4 -- "$f" 2>/dev/null | tr -d ' \n')" == "50450000" ]] || return 1
+  machine="$(od -An -tx2 -j$((off + 4)) -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [[ "$machine" == "8664" ]]
+}
+
+larp_is_wine_builtin() {
+  head -c 128 -- "$1" 2>/dev/null | grep -aqE 'Wine (builtin|placeholder) DLL'
+}
+
+larp_sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
   else
-    size="$(wc -c < "$dll" 2>/dev/null || echo 0)"
+    return 1
   fi
-  [[ "$size" -ge 1000000 ]]
+}
+
+larp_install_if_changed() {
+  local src="$1" dst="$2" required="${3:-0}" tmp
+  if [[ ! -f "$src" ]]; then
+    if [[ "$required" == "1" ]]; then
+      printf 'error: required file missing: %s\n' "$src" >&2
+      return 1
+    fi
+    return 0
+  fi
+  if [[ -f "$dst" && ! -L "$dst" ]] && cmp -s "$src" "$dst"; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$dst")"
+  tmp="$(mktemp "${dst}.tmp.XXXXXX")"
+  if install -m 0644 "$src" "$tmp" && mv -fT "$tmp" "$dst"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  printf 'error: failed to install %s -> %s\n' "$src" "$dst" >&2
+  return 1
+}
+
+larp_has_native_d3dcompiler() {
+  local dll
+  dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
+  larp_is_pe64 "$dll" && ! larp_is_wine_builtin "$dll"
 }
 
 larp_find_nvidia_wine_dir() {
