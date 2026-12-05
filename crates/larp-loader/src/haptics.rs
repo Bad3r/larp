@@ -628,7 +628,8 @@ unsafe fn install_speaker(base: usize, size: usize) -> bool {
     for (i, &(at, bytes)) in writes.iter().enumerate() {
         // SAFETY: checked sites inside the mapped image.
         if unsafe { VirtualProtect(at as *const _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut olds[i]) } == 0 {
-            for (j, &(at, bytes)) in writes[..i].iter().enumerate() {
+            // Last to first, as on success: a shared page ends as it was.
+            for (j, &(at, bytes)) in writes[..i].iter().enumerate().rev() {
                 let mut old = 0;
                 // SAFETY: giving back the protection taken above.
                 unsafe { VirtualProtect(at as *const _, bytes.len(), olds[j], &mut old) };
