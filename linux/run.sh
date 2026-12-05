@@ -357,33 +357,48 @@ export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 
 extra_pv_paths=()
-if [[ -n "${LARP_DUALSENSE_ICONS_PATH:-}" ]]; then
-  if [[ "$LARP_DUALSENSE_ICONS_PATH" != [A-Za-z]:* ]]; then
-    if [[ -d "$LARP_DUALSENSE_ICONS_PATH" ]]; then
-      extra_pv_paths+=("$LARP_DUALSENSE_ICONS_PATH")
-      LARP_DUALSENSE_ICONS_PATH="$(larp_to_wine_path "$LARP_DUALSENSE_ICONS_PATH")"
-      export LARP_DUALSENSE_ICONS_PATH
-    else
-      printf 'warning: LARP_DUALSENSE_ICONS_PATH="%s" does not exist; ignoring.\n' "$LARP_DUALSENSE_ICONS_PATH" >&2
-      unset LARP_DUALSENSE_ICONS_PATH
+larp_prepare_wine_path_var() {
+  local var_name="$1" kind="$2"
+  local val="${!var_name:-}" host_path=""
+  [[ -n "$val" ]] || return 1
+  if [[ "$val" == [Zz]:* ]]; then
+    host_path="${val#[Zz]:}"
+    host_path="${host_path//\\//}"
+    if [[ "$kind" == "dir" && -d "$host_path" ]]; then
+      extra_pv_paths+=("$host_path")
+    elif [[ "$kind" == "file" && -f "$host_path" ]]; then
+      extra_pv_paths+=("$(dirname "$(larp_abspath "$host_path")")")
     fi
+    return 0
+  elif [[ "$val" == [A-Za-z]:* ]]; then
+    return 0
   fi
+  if [[ "$kind" == "dir" && -d "$val" ]]; then
+    extra_pv_paths+=("$val")
+    printf -v "$var_name" '%s' "$(larp_to_wine_path "$val")"
+    export "${var_name?}"
+    return 0
+  elif [[ "$kind" == "file" && -f "$val" ]]; then
+    extra_pv_paths+=("$(dirname "$(larp_abspath "$val")")")
+    printf -v "$var_name" '%s' "$(larp_to_wine_path "$val")"
+    export "${var_name?}"
+    return 0
+  fi
+  printf 'warning: %s="%s" does not exist; ignoring.\n' "$var_name" "$val" >&2
+  unset "$var_name"
+  return 1
+}
+
+if [[ -n "${LARP_DUALSENSE_ICONS_PATH:-}" ]]; then
+  larp_prepare_wine_path_var LARP_DUALSENSE_ICONS_PATH dir || true
 elif [[ -d "$LOCAL_DATA_DIR/data/dualsense-icons" ]]; then
   LARP_DUALSENSE_ICONS_PATH="$(larp_to_wine_path "$LOCAL_DATA_DIR/data/dualsense-icons")"
   export LARP_DUALSENSE_ICONS_PATH
 fi
 
-# larp.exe reads LARP_CONTROLS_INI as a Windows path.
-if [[ -n "${LARP_CONTROLS_INI:-}" && "$LARP_CONTROLS_INI" != [A-Za-z]:* ]]; then
-  if [[ -f "$LARP_CONTROLS_INI" ]]; then
-    extra_pv_paths+=("$(dirname "$(larp_abspath "$LARP_CONTROLS_INI")")")
-    LARP_CONTROLS_INI="$(larp_to_wine_path "$LARP_CONTROLS_INI")"
-    export LARP_CONTROLS_INI
-  else
-    printf 'warning: LARP_CONTROLS_INI="%s" does not exist; ignoring.\n' "$LARP_CONTROLS_INI" >&2
-    unset LARP_CONTROLS_INI
-  fi
-fi
+# larp.exe reads LARP_CONTROLS_INI and LARP_SDL_PATH as Windows paths.
+larp_prepare_wine_path_var LARP_CONTROLS_INI file || true
+larp_prepare_wine_path_var LARP_SDL_PATH dir || true
 
 dlss_symlinks=()
 # Which vkd3d-proton goes into the prefix; the log records it. Only the patched build
@@ -393,7 +408,7 @@ VKD3D_PROTON_WARNING=""
 VKD3D_PATCHED_DIR=""
 case "$GPU_VENDOR" in
   nvidia)
-    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
+    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache,dxr11,no_descriptor_heap}"
     export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
     export VKD3D_FILTER_DEVICE_NAME="${VKD3D_FILTER_DEVICE_NAME:-NVIDIA}"
     export DXVK_FILTER_DEVICE_NAME="${DXVK_FILTER_DEVICE_NAME:-NVIDIA}"
@@ -726,6 +741,7 @@ LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
 LARP_SONY_PAD:                ${LARP_SONY_PAD:-}
 LARP_SPEAKER:                 ${LARP_SPEAKER:-}
 LARP_DUALSENSE_ICONS_PATH:    ${LARP_DUALSENSE_ICONS_PATH:-}
+LARP_SDL_PATH:                ${LARP_SDL_PATH:-}
 LARP_PHONE_PHOTO_BACK:        ${LARP_PHONE_PHOTO_BACK:-}
 LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
