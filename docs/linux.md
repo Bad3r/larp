@@ -2,6 +2,8 @@
 
 `larp.exe` compiles on Linux as a Windows `x86_64-pc-windows-msvc` binary via `cargo-xwin`, then runs through `umu-launcher` and Steam Proton (`vkd3d-proton`).
 
+**Related guides:** [Controls & DualSense](controls-and-input.md) · [CLI & Environment Variables](environment-variables.md) · [Troubleshooting & Crash Offsets](troubleshooting-and-crashes.md) · [FAQ](faq.md)
+
 ## Proprietary and Copyrighted Files
 
 This repository contains **zero** game files, Windows system DLLs, MSVC/Windows SDK redistributables, or GPU vendor binaries. You must supply your own:
@@ -106,6 +108,27 @@ Once configured, you can start the game simply with:
 
 ---
 
+## Command Quick Reference
+
+| Script | Key Flags | Purpose |
+|---|---|---|
+| [`linux/build.sh`](../linux/build.sh) | `--install-toolchain`, `--check-deps`, `--diag`, `--tracy` | Cross-compiles `larp.exe` (`x86_64-pc-windows-msvc`) and compiles `85` `.dxil` replacement shaders. |
+| [`linux/setup.sh`](../linux/setup.sh) | `--check`, `--non-interactive`, `--accept-d3dcompiler-license`, `--accept-dlss-license`, `--d3dcompiler <path>`, `--dlss-dir <dir>`, `--skip-d3dcompiler`, `--force-d3dcompiler`, `--skip-dlss`, `--force-dlss` | Walks through `~/.config/larp/linux.env`, initializes the Proton prefix, installs opt-in `d3dcompiler_47.dll` and `nvngx_dlss.dll`, and links NVIDIA driver DLLs. |
+| [`linux/run.sh`](../linux/run.sh) | `--dry-run`, `--print-env`, `--setup`, `--no-netns`, `--no-tail`, `--gpu auto\|nvidia\|amd`, `--profile release\|diag\|tracy`, `-- <larp args>` | Launches `larp.exe` under `umu-run` with isolated netns, GPU defaults, and failure diagnostics. |
+
+---
+
+## VRAM Profiles (`series-s` vs `series-x`), Saves & Shader Cache
+
+- **VRAM profile (`series-x` vs `series-s`):** `linux/run.sh` defaults to `series-x`. For **8–12 GB VRAM** cards, pass extra arguments after `--` to run the Series S profile and cap streaming memory:
+  ```bash
+  ./linux/run.sh -- --console series-s --stream-budget 2500
+  ```
+- **Save directory (`7952987A`):** Saves and Xbox storage live under `$LARP_LINUX_DATA/data/7952987A/` (`~/.local/share/larp/data/7952987A/` or `$LARP_HOME/data/7952987A/`). When migrating saves from Windows, Darner, or VIctory, copy **both** `saves/` and `storage/` (never `settings.ini`).
+- **Clearing shader caches:** Removing `$LARP_LINUX_CACHE` (`~/.cache/larp` or `$LARP_HOME/cache`) clears cached pipelines and shader artifacts without touching your saves or Proton prefix.
+
+---
+
 ## Network Isolation & Linux Stability Defaults
 
 - **Isolated network namespace**: `linux/run.sh` runs `umu-run` inside `unshare --user --map-current-user --net` by default, preventing outbound crash uploads (such as Backtrace) without breaking X11 or host audio. Pass `--no-netns` or set `LARP_NO_NETNS=1` to run in the host network namespace.
@@ -166,6 +189,8 @@ All `LARP_*` variables below are allowlisted in `linux/run.sh` (short aliases fr
 ## Troubleshooting
 
 - **Host ray tracing says `disabled` / `Load4` shader compile error**: run `D3DCOMPILER_ACCEPT_LICENSE=1 ./linux/setup.sh` (or `./linux/setup.sh --d3dcompiler /path/to/d3dcompiler_47.dll`) so native Microsoft `d3dcompiler_47.dll` is installed in the Wine prefix. Wine's builtin `d3dcompiler_47.dll` (`vkd3d-shader`) cannot compile `RWByteAddressBuffer::Load4`.
-- **`int3` / `0x80000003` crash at startup with custom resolution**: leave `LARP_RESOLUTION` unset on Series X builds. The title allocates a fixed 64 MiB 4K backbuffer arena and asserts if lower resolutions leave too much of that arena unused; `larp` scales the window automatically.
+- **`int3` / `0x80000003` (`+0x247af2d`) crash at startup with custom resolution**: `v4+` fixed standard 16:9 custom resolutions (`1440p`/`1080p`/`936p`/`720p`) via legacy UI layout + aligned UI memory pools, while older builds or unsupported sizes still assert. Delete any custom `resolution = ...` line in `$LARP_LINUX_DATA/data/7952987A/settings.ini` and use `LARP_UPSCALER_SCALE` (`quality`, `balanced`, `performance`, `ultra performance`) if a startup assert occurs.
+- **DualSense / DS4 `failed to open hidraw node` warning**: ensure your user can read/write `/dev/hidraw*` devices (install your distro's `steam-devices` / udev `uaccess` rules and reconnect the controller), or set `LARP_SONY_PAD=0` to use SDL3/XInput.
+- **Inspecting crashes & logs**: `linux/run.sh` writes each launch to `$LARP_LINUX_DATA/logs/play-YYYYMMDD-HHMMSS.log` (symlinked at `$LARP_LINUX_DATA/play.log`) and prints the last error lines on failure.
 - **Blank/frozen window under X11 compositors (`picom`, etc.) or tiling WMs**: toggle fullscreen with your window manager or `Alt+Enter` so the compositor unredirects the swap chain window.
 - **Debugging stalls or black frames**: launch with `LARP_STALL_S=5` (dumps all thread stacks on stalls) or `LARP_CAPTURE=/tmp/larp-capture` (saves presented PNGs), e.g. `LARP_STALL_S=5 ./linux/run.sh`.
