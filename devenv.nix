@@ -10,8 +10,8 @@
     pkgs.llvmPackages_latest.llvm
     pkgs.directx-shader-compiler
     pkgs.umu-launcher
-    pkgs.winetricks
-    pkgs.cabextract
+    pkgs.unzip
+    pkgs.util-linux
     pkgs.curl
     pkgs.shellcheck
   ];
