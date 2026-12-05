@@ -53,6 +53,9 @@ pub enum Target {
     /// in dB on top of the title's mix (`larp_loader::haptics`
     /// `ask_speaker_gain`).
     SpeakerGain,
+    /// Display language for the layer's menu, overlay and advisor
+    /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
+    Language,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -75,6 +78,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::SpeakerGain => Some("10 dB"),
+            Target::Language => Some("auto"),
         }
     }
 
@@ -91,7 +95,8 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::SpeakerGain => false,
+            | Target::SpeakerGain
+            | Target::Language => false,
         }
     }
 }
@@ -200,6 +205,24 @@ const fn untested(
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
 /// fields (the layer's swap chain is not an HDR one).
 pub const SETTINGS: &[Setting] = &[
+    Setting {
+        key: "language",
+        page: Page::Picture,
+        label: "Language",
+        about: "Display language for the menu, performance overlay and advisor. Takes effect immediately.",
+        target: Target::Language,
+        choices: &[
+            c("en", 0.0),
+            c("de", 1.0),
+            c("fr", 2.0),
+            c("pl", 3.0),
+            c("tr", 4.0),
+            c("zh-CN", 5.0),
+            c("zh-TW", 6.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_LANGUAGE"),
+    },
     Setting {
         key: "resolution",
         page: Page::Picture,
