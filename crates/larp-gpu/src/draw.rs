@@ -6651,7 +6651,10 @@ impl State {
             return;
         }
         let listed = crate::capture::listed(crate::queue::presented() + 1);
-        let logged = listed || TRACED.fetch_add(1, Ordering::Relaxed) < 64;
+        let logged = listed || TRACED.load(Ordering::Relaxed) < 64 && TRACED.fetch_add(1, Ordering::Relaxed) < 64;
+        if !logged && FRAME.lock().unwrap_or_else(|e| e.into_inner()).len() >= 256 {
+            return;
+        }
         let targets: Vec<String> = self
             .targets
             .iter()
