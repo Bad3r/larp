@@ -696,6 +696,7 @@ mod player {
             return;
         }
         let mut announced = false;
+        let mut play_failed = false;
         while !sony_pad::is_stopping() {
             if sony_pad::active_kind() == Some(PadKind::DualShock4) {
                 clear_rings();
@@ -707,7 +708,15 @@ mod player {
                 Ok(Some((device, name))) => {
                     announced = false;
                     // SAFETY: valid device from `find`.
-                    let _ = unsafe { play(&device, &name) };
+                    if let Err(e) = unsafe { play(&device, &name) } {
+                        // Retried every 3 s: warn once, then keep it to debug.
+                        if play_failed {
+                            tracing::debug!(name, error = %e, "haptics: DualSense USB audio stream failed; retrying");
+                        } else {
+                            tracing::warn!(name, error = %e, "haptics: DualSense USB audio stream failed; retrying every 3 s");
+                            play_failed = true;
+                        }
+                    }
                 }
                 Ok(None) if !announced => {
                     tracing::debug!("haptics: no 4-ch DualSense USB audio endpoint found yet; retrying");
