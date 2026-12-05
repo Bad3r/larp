@@ -13,6 +13,7 @@ DRY_RUN=0
 RUN_SETUP=0
 NO_TAIL=0
 PRINT_ENV=0
+NO_NETNS="${LARP_NO_NETNS:-0}"
 PROFILE="release"
 GAME_ARG=""
 PASS_ARGS=()
@@ -28,6 +29,7 @@ Options:
   --setup                  Run linux/setup.sh before launching
   --profile <name>         Binary profile: release (default), diag, or tracy
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
+  --no-netns               Run in host network namespace instead of unshare --net
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
@@ -60,6 +62,10 @@ while [[ $# -gt 0 ]]; do
       fi
       export LARP_LINUX_GPU="$2"
       shift 2
+      ;;
+    --no-netns)
+      NO_NETNS=1
+      shift
       ;;
     --no-tail)
       NO_TAIL=1
@@ -152,10 +158,18 @@ if [[ -z "$PROTON_DIR" ]]; then
   exit 1
 fi
 
+# Capture launcher-local paths before sanitizing LARP_* variables for larp.exe.
+LOCAL_DATA_DIR="$LARP_LINUX_DATA"
+LOCAL_CACHE_DIR="$LARP_LINUX_CACHE"
+LOCAL_DLSS_DIR="$LARP_LINUX_DLSS_DIR"
+LOCAL_LOG_CFG="$LARP_LINUX_LOG"
+LOCAL_VKD3D_CUSTOM_DIR="${LARP_VKD3D_PROTON_DIR:-$LOCAL_DATA_DIR/vkd3d-proton}"
+SYS32="$(larp_wine_system32_dir)"
+
 if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
   printf 'warning: Proton prefix %s is not initialized yet; run %s/setup.sh first for best results.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 elif ! larp_has_native_d3dcompiler; then
-  printf 'warning: native d3dcompiler_47.dll is not installed in %s/pfx; host ray tracing will stay disabled until %s/setup.sh runs.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
+  printf 'warning: native d3dcompiler_47.dll is not installed in %s; host ray tracing will stay disabled until %s/setup.sh runs.\n' "$SYS32" "$SCRIPT_DIR" >&2
 fi
 
 if [[ -n "${LARP_RESOLUTION:-}" ]]; then
@@ -174,10 +188,42 @@ DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
 
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
-export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
+export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0}"
+export DISABLE_LSFGVK="${DISABLE_LSFGVK:-1}"
 
-export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LARP_LINUX_CACHE")}"
-export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LARP_LINUX_DATA/data")}"
+if [[ ";${WINEDLLOVERRIDES:-};" != *";d3dcompiler_47="* ]]; then
+  export WINEDLLOVERRIDES="d3dcompiler_47=n,b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+fi
+
+# Map short aliases (matching larp-linux) when LARP_* counterparts are unset.
+map_short_alias() {
+  local short_name="$1" larp_name="$2"
+  if [[ -z "${!larp_name:-}" && -n "${!short_name:-}" ]]; then
+    export "$larp_name=${!short_name}"
+  fi
+}
+
+map_short_alias SONY_PAD LARP_SONY_PAD
+map_short_alias DUALSENSE_RUMBLE LARP_DUALSENSE_RUMBLE
+map_short_alias HAPTICS_GAIN_DB LARP_HAPTICS_GAIN_DB
+map_short_alias HAPTICS_LOG LARP_HAPTICS_LOG
+map_short_alias SPEAKER LARP_SPEAKER
+map_short_alias SPEAKER_GAIN_DB LARP_SPEAKER_GAIN_DB
+map_short_alias SPEAKER_SCANNER LARP_SPEAKER_SCANNER
+map_short_alias PAD_EFFECTS_LOG LARP_PAD_EFFECTS_LOG
+map_short_alias DUALSENSE_ICONS_PATH LARP_DUALSENSE_ICONS_PATH
+map_short_alias PHONE_PHOTO_BACK LARP_PHONE_PHOTO_BACK
+map_short_alias DSP_PASS LARP_DSP_PASS
+map_short_alias DSP_PASS_GAIN LARP_DSP_PASS_GAIN
+map_short_alias DSP_PASS_MAX_IR LARP_DSP_PASS_MAX_IR
+map_short_alias DSP_PHONE LARP_DSP_PHONE
+map_short_alias DSP_LOG LARP_DSP_LOG
+map_short_alias FRAME_RATE LARP_FRAME_RATE
+map_short_alias SHADER_OPT LARP_SHADER_OPT
+map_short_alias MESH_EDGE_FLAGS LARP_MESH_EDGE_FLAGS
+
+export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LOCAL_CACHE_DIR")}"
+export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LOCAL_DATA_DIR/data")}"
 
 SHADER_REPLACE_DIR="$REPO_ROOT/target/shader-replace"
 if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
@@ -191,56 +237,302 @@ export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 
+extra_pv_paths=()
+if [[ -n "${LARP_DUALSENSE_ICONS_PATH:-}" ]]; then
+  if [[ "$LARP_DUALSENSE_ICONS_PATH" != [A-Za-z]:* ]]; then
+    if [[ -d "$LARP_DUALSENSE_ICONS_PATH" ]]; then
+      extra_pv_paths+=("$LARP_DUALSENSE_ICONS_PATH")
+      LARP_DUALSENSE_ICONS_PATH="$(larp_to_wine_path "$LARP_DUALSENSE_ICONS_PATH")"
+      export LARP_DUALSENSE_ICONS_PATH
+    else
+      printf 'warning: LARP_DUALSENSE_ICONS_PATH="%s" does not exist; ignoring.\n' "$LARP_DUALSENSE_ICONS_PATH" >&2
+      unset LARP_DUALSENSE_ICONS_PATH
+    fi
+  fi
+elif [[ -d "$LOCAL_DATA_DIR/data/dualsense-icons" ]]; then
+  LARP_DUALSENSE_ICONS_PATH="$(larp_to_wine_path "$LOCAL_DATA_DIR/data/dualsense-icons")"
+  export LARP_DUALSENSE_ICONS_PATH
+fi
+
 dlss_symlinks=()
 case "$GPU_VENDOR" in
   nvidia)
+    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
     export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
     export VKD3D_FILTER_DEVICE_NAME="${VKD3D_FILTER_DEVICE_NAME:-NVIDIA}"
     export DXVK_FILTER_DEVICE_NAME="${DXVK_FILTER_DEVICE_NAME:-NVIDIA}"
     export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
     export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
-    export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$LARP_LINUX_CACHE/gl-shader-cache}"
+    export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$LOCAL_CACHE_DIR/gl-shader-cache}"
 
-    if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
-      export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LARP_LINUX_DLSS_DIR")}"
+    if [[ -e "$LOCAL_DLSS_DIR/nvngx_dlss.dll" ]]; then
+      export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LOCAL_DLSS_DIR")}"
       export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
       export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
       export LARP_REFLEX="${LARP_REFLEX:-boost}"
-      dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
-      if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
+      dlss_symlinks+=("$LOCAL_DLSS_DIR/nvngx_dlss.dll")
+      if [[ -e "$LOCAL_DLSS_DIR/nvngx_dlssg.dll" ]]; then
         export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
         export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
-        dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll")
+        dlss_symlinks+=("$LOCAL_DLSS_DIR/nvngx_dlssg.dll")
       fi
-      if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssd.dll" ]]; then
-        dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlssd.dll")
+      if [[ -e "$LOCAL_DLSS_DIR/nvngx_dlssd.dll" ]]; then
+        dlss_symlinks+=("$LOCAL_DLSS_DIR/nvngx_dlssd.dll")
       fi
     fi
     ;;
   amd)
     export AMD_VULKAN_ICD="${AMD_VULKAN_ICD:-RADV}"
+    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache,dxr11,no_descriptor_heap}"
+    export VKD3D_FORCE_WAVE32="${VKD3D_FORCE_WAVE32:-1}"
+
+    if [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" && -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
+      for vkd_dll in d3d12.dll d3d12core.dll; do
+        if ! larp_is_pe64 "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll"; then
+          printf 'error: %s/%s is not a 64-bit Windows PE DLL.\n' "$LOCAL_VKD3D_CUSTOM_DIR" "$vkd_dll" >&2
+          exit 1
+        fi
+        if [[ "$PRINT_ENV" -eq 0 && -d "$SYS32" ]]; then
+          larp_install_if_changed "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll" "$SYS32/$vkd_dll" 1
+        fi
+      done
+      if [[ ";${WINEDLLOVERRIDES:-};" != *";d3d12="* ]]; then
+        export WINEDLLOVERRIDES="d3d12=n,b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+      fi
+      if [[ ";${WINEDLLOVERRIDES:-};" != *";d3d12core="* ]]; then
+        export WINEDLLOVERRIDES="d3d12core=n,b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+      fi
+    elif [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" || -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
+      printf 'error: incomplete %s (need both 64-bit d3d12.dll and d3d12core.dll).\n' "$LOCAL_VKD3D_CUSTOM_DIR" >&2
+      exit 1
+    fi
+
+    if [[ "$PRINT_ENV" -eq 0 && -d "$SYS32" ]]; then
+      for fsr4_cand in "$LOCAL_DATA_DIR/fsr4/amdxcffx64.dll" "$LOCAL_DATA_DIR/fsr/amdxcffx64.dll"; do
+        if larp_is_pe64 "$fsr4_cand"; then
+          larp_install_if_changed "$fsr4_cand" "$SYS32/amdxcffx64.dll"
+          break
+        fi
+      done
+    fi
+
     if [[ -n "${LARP_FSR_PATH:-}" ]]; then
       export LARP_UPSCALER="${LARP_UPSCALER:-fsr}"
       export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
     fi
     ;;
+  *)
+    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
+    ;;
 esac
+
+# Network isolation prevents outbound crash uploads (such as Backtrace) without blocking
+# X11 or host audio. Note: umu-run rejects UID 0, so map the current user explicitly.
+NETNS_CMD=()
+NETNS_MODE="host"
+if [[ "$NO_NETNS" == "1" ]]; then
+  NETNS_MODE="host (LARP_NO_NETNS=1)"
+elif command -v unshare >/dev/null 2>&1; then
+  if unshare --user --map-current-user --net true 2>/dev/null; then
+    NETNS_CMD=(unshare --user --map-current-user --net)
+    NETNS_MODE="isolated"
+  elif unshare --user --map-user="$(id -u)" --map-group="$(id -g)" --net true 2>/dev/null; then
+    NETNS_CMD=(unshare --user --map-user="$(id -u)" --map-group="$(id -g)" --net)
+    NETNS_MODE="isolated"
+  else
+    NETNS_MODE="host (unshare unavailable)"
+  fi
+else
+  NETNS_MODE="host (unshare missing)"
+fi
+
+if [[ "$NETNS_MODE" == "isolated" ]]; then
+  if [[ "${SDL_JOYSTICK_DISABLE_UDEV:-1}" != "0" ]]; then
+    export SDL_JOYSTICK_DISABLE_UDEV=1
+  else
+    unset SDL_JOYSTICK_DISABLE_UDEV
+  fi
+fi
+
+# Strip launcher-only and unrecognized LARP_* variables before invoking Wine / larp.exe.
+declare -A LARP_LAUNCHER_VARS=(
+  [LARP_DLSS_SOURCE_DIR]=1
+  [LARP_GAME_DIR]=1
+  [LARP_GAME_EXE]=1
+  [LARP_HOME]=1
+  [LARP_IN_NIX_SHELL]=1
+  [LARP_LINUX_CACHE]=1
+  [LARP_LINUX_CONFIG]=1
+  [LARP_LINUX_DATA]=1
+  [LARP_LINUX_DLSS_DIR]=1
+  [LARP_LINUX_GPU]=1
+  [LARP_LINUX_LOG]=1
+  [LARP_NO_NETNS]=1
+  [LARP_NO_NIX_AUTO]=1
+  [LARP_VKD3D_PROTON_DIR]=1
+)
+
+declare -A LARP_RUNTIME_ALLOWLIST=(
+  [LARP_AFTERMATH]=1
+  [LARP_AFTERMATH_PATH]=1
+  [LARP_ALIAS_POOL_DUMP]=1
+  [LARP_ALIAS_SHARE]=1
+  [LARP_AMD_GLASS_PREPASS]=1
+  [LARP_ASK_WHY]=1
+  [LARP_CACHE_DIR]=1
+  [LARP_CAPTURE]=1
+  [LARP_CAPTURE_FRAMES]=1
+  [LARP_CAPTURE_WORLD]=1
+  [LARP_CAPTURE_WORLD_EVERY]=1
+  [LARP_CARD_TIMES]=1
+  [LARP_CONTROLS]=1
+  [LARP_CORES]=1
+  [LARP_D3D12_DEBUG]=1
+  [LARP_D3D12_DRED]=1
+  [LARP_D3D12_GBV]=1
+  [LARP_DARK_TITLE]=1
+  [LARP_DATA_DIR]=1
+  [LARP_DISPLAY_MODE]=1
+  [LARP_DISPLAY_REFRESH]=1
+  [LARP_DLSS_JITTER]=1
+  [LARP_DLSS_LOG]=1
+  [LARP_DLSS_PATH]=1
+  [LARP_DLSS_PRESET]=1
+  [LARP_DSP_LOG]=1
+  [LARP_DSP_PASS]=1
+  [LARP_DSP_PASS_GAIN]=1
+  [LARP_DSP_PASS_MAX_IR]=1
+  [LARP_DSP_PHONE]=1
+  [LARP_DSTORAGE_CACHE_CHECK]=1
+  [LARP_DSTORAGE_CACHE_GB]=1
+  [LARP_DSTORAGE_STAGING_MB]=1
+  [LARP_DSTORAGE_WORKERS]=1
+  [LARP_DS_LIGHTBAR]=1
+  [LARP_DS_TRIGGERS]=1
+  [LARP_DUALSENSE]=1
+  [LARP_DUALSENSE_ICONS_PATH]=1
+  [LARP_DUALSENSE_RUMBLE]=1
+  [LARP_DUMP_DRAW_BYTES]=1
+  [LARP_DUMP_TARGETS]=1
+  [LARP_DXIL]=1
+  [LARP_EMIT_DUMP]=1
+  [LARP_EXPOSURE]=1
+  [LARP_FRAME_GENERATION]=1
+  [LARP_FRAME_GENERATOR]=1
+  [LARP_FRAME_RATE]=1
+  [LARP_FSR_PATH]=1
+  [LARP_GPU_TIMING]=1
+  [LARP_HAPTICS_GAIN_DB]=1
+  [LARP_HAPTICS_LOG]=1
+  [LARP_HDR]=1
+  [LARP_HDR_MAX_NITS]=1
+  [LARP_HDR_PAPER_WHITE]=1
+  [LARP_HEAP_CHECK]=1
+  [LARP_HOST_MAX_WAVE]=1
+  [LARP_INPUT_SCRIPT]=1
+  [LARP_KEPT_CHECK]=1
+  [LARP_LEAVE_OUT]=1
+  [LARP_LOG]=1
+  [LARP_LOOP_REPORT]=1
+  [LARP_MESH_EDGE_FLAGS]=1
+  [LARP_MFG_UNLOCKER]=1
+  [LARP_MFG_UNLOCKER_DLL]=1
+  [LARP_MOUSE_INVERT_Y]=1
+  [LARP_MOUSE_SENS]=1
+  [LARP_NAME_OBJECTS]=1
+  [LARP_NO_ADVISOR]=1
+  [LARP_NO_MODS]=1
+  [LARP_NOTE_BUFFERS]=1
+  [LARP_ONE_QUEUE]=1
+  [LARP_PAD_EFFECTS_LOG]=1
+  [LARP_PERF_OVERLAY]=1
+  [LARP_PHONE_PHOTO_BACK]=1
+  [LARP_PIX]=1
+  [LARP_PRELOAD_CPU]=1
+  [LARP_PRELOAD_THREADS]=1
+  [LARP_PROMPTS]=1
+  [LARP_RECORD]=1
+  [LARP_RECORD_BACKLOG_MB]=1
+  [LARP_RECORD_CHUNK_MB]=1
+  [LARP_RECORD_CONSTANTS]=1
+  [LARP_RECORD_COPIES]=1
+  [LARP_RECORD_CROP]=1
+  [LARP_RECORD_DEPTH]=1
+  [LARP_RECORD_FIRST]=1
+  [LARP_RECORD_FLASH]=1
+  [LARP_RECORD_POOL_MB]=1
+  [LARP_RECORD_RING_MB]=1
+  [LARP_RECORD_TOGGLE_GB]=1
+  [LARP_REFLEX]=1
+  [LARP_RELAUNCHED_FROM]=1
+  [LARP_RESOLUTION]=1
+  [LARP_RT_POSITIONS_MB]=1
+  [LARP_RT_WHOLE]=1
+  [LARP_SDL_PATH]=1
+  [LARP_SHADER_LOOP_LIMIT]=1
+  [LARP_SHADER_NAMES]=1
+  [LARP_SHADER_OPT]=1
+  [LARP_SHADER_REPLACE]=1
+  [LARP_SHADER_SAVE]=1
+  [LARP_SHARPENING]=1
+  [LARP_SKIP_PIPELINES]=1
+  [LARP_SONY_PAD]=1
+  [LARP_SPEAKER]=1
+  [LARP_SPEAKER_GAIN_DB]=1
+  [LARP_SPEAKER_SCANNER]=1
+  [LARP_STACKS]=1
+  [LARP_STALL_S]=1
+  [LARP_STREAMED_FINAL_CHECK]=1
+  [LARP_SUBRENDER_WORKERS]=1
+  [LARP_TEXTURE_DETAIL]=1
+  [LARP_TRACY_FINE]=1
+  [LARP_TRACY_WAIT]=1
+  [LARP_TRAINER]=1
+  [LARP_UPSCALER]=1
+  [LARP_UPSCALER_SCALE]=1
+  [LARP_VEHICLE_AUTO_CENTER]=1
+  [LARP_VIEW_LIMIT]=1
+  [LARP_WARP]=1
+  [LARP_WATCH_PICKS]=1
+  [LARP_WCHEAP_FINAL_CHECK]=1
+  [LARP_WHEEL_SCROLL_INVERT]=1
+  [LARP_WHEEL_SENS]=1
+  [LARP_WRITERS]=1
+)
+
+while IFS= read -r larp_var; do
+  [[ -n "$larp_var" ]] || continue
+  if [[ -n "${LARP_LAUNCHER_VARS[$larp_var]:-}" ]]; then
+    unset "$larp_var"
+  elif [[ -z "${LARP_RUNTIME_ALLOWLIST[$larp_var]:-}" ]]; then
+    printf 'warning: ignoring unrecognized LARP_* variable: %s\n' "$larp_var" >&2
+    unset "$larp_var"
+  fi
+done < <(compgen -e LARP_ || true)
 
 PV_RW="$(larp_collect_pv_paths \
   "$REPO_ROOT" \
   "$GAME_DIR" \
-  "$LARP_LINUX_DATA" \
-  "$LARP_LINUX_CACHE" \
+  "$LOCAL_DATA_DIR" \
+  "$LOCAL_CACHE_DIR" \
   "$WINEPREFIX" \
-  "$LARP_LINUX_DLSS_DIR" \
-  "${dlss_symlinks[@]}")"
+  "$LOCAL_DLSS_DIR" \
+  ${dlss_symlinks[@]+"${dlss_symlinks[@]}"} \
+  ${extra_pv_paths[@]+"${extra_pv_paths[@]}"})"
 if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
 fi
 
 LARP_EXE_WIN="$(larp_to_wine_path "$LARP_EXE")"
 GAME_EXE_WIN="$(larp_to_wine_path "$GAME_EXE")"
-LOG_WIN="$(larp_to_wine_path "$LARP_LINUX_LOG")"
+
+STAMP="$(date +%Y%m%d-%H%M%S)"
+if [[ "$LOCAL_LOG_CFG" == "$LOCAL_DATA_DIR/play.log" ]]; then
+  ACTUAL_LOG="$LOCAL_DATA_DIR/logs/play-$STAMP.log"
+else
+  ACTUAL_LOG="$LOCAL_LOG_CFG"
+fi
+LOG_WIN="$(larp_to_wine_path "$ACTUAL_LOG")"
 
 RUN_ARGS=("run" "$GAME_EXE_WIN")
 if [[ "$DRY_RUN" -eq 0 ]]; then
@@ -251,10 +543,17 @@ RUN_ARGS+=("${PASS_ARGS[@]}")
 if [[ "$PRINT_ENV" -eq 1 ]]; then
   cat <<EOF
 GPU vendor:                   $GPU_VENDOR
+NETNS_MODE:                   $NETNS_MODE
+SDL_JOYSTICK_DISABLE_UDEV:    ${SDL_JOYSTICK_DISABLE_UDEV:-}
+GLIBC_TUNABLES:               $GLIBC_TUNABLES
+DISABLE_LSFGVK:               $DISABLE_LSFGVK
+VKD3D_CONFIG:                 ${VKD3D_CONFIG:-}
+VKD3D_FORCE_WAVE32:           ${VKD3D_FORCE_WAVE32:-}
+WINEDLLOVERRIDES:             ${WINEDLLOVERRIDES:-}
 PROTONPATH:                   $PROTONPATH
 WINEPREFIX:                   $WINEPREFIX
-LARP_LINUX_DATA:              $LARP_LINUX_DATA
-LARP_LINUX_CACHE:             $LARP_LINUX_CACHE
+LOCAL_DATA_DIR:               $LOCAL_DATA_DIR
+LOCAL_CACHE_DIR:              $LOCAL_CACHE_DIR
 PRESSURE_VESSEL_FILESYSTEMS_RW=${PRESSURE_VESSEL_FILESYSTEMS_RW:-}
 LARP_CACHE_DIR:               $LARP_CACHE_DIR
 LARP_DATA_DIR:                $LARP_DATA_DIR
@@ -266,6 +565,11 @@ LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
 LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
+LARP_SONY_PAD:                ${LARP_SONY_PAD:-}
+LARP_SPEAKER:                 ${LARP_SPEAKER:-}
+LARP_DUALSENSE_ICONS_PATH:    ${LARP_DUALSENSE_ICONS_PATH:-}
+LARP_DSP_PASS:                ${LARP_DSP_PASS:-}
+LARP_PHONE_PHOTO_BACK:        ${LARP_PHONE_PHOTO_BACK:-}
 LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
 LARP_EXE_WIN:                 $LARP_EXE_WIN
@@ -275,8 +579,36 @@ EOF
   exit 0
 fi
 
-mkdir -p "$(dirname "$LARP_LINUX_LOG")" "$LARP_LINUX_DATA/data" "$LARP_LINUX_CACHE/gl-shader-cache"
-: > "$LARP_LINUX_LOG"
+mkdir -p \
+  "$(dirname "$ACTUAL_LOG")" \
+  "$LOCAL_DATA_DIR/logs" \
+  "$LOCAL_DATA_DIR/data" \
+  "$LOCAL_CACHE_DIR/gl-shader-cache"
+
+if [[ "$LOCAL_LOG_CFG" == "$LOCAL_DATA_DIR/play.log" ]]; then
+  if [[ -f "$LOCAL_DATA_DIR/play.log" && ! -L "$LOCAL_DATA_DIR/play.log" ]]; then
+    mv -f "$LOCAL_DATA_DIR/play.log" "$LOCAL_DATA_DIR/logs/play-prev-$STAMP.log"
+  fi
+  if [[ -e "$ACTUAL_LOG" ]]; then
+    ACTUAL_LOG="$(mktemp "$LOCAL_DATA_DIR/logs/play-$STAMP.XXXXXX.log")"
+    LOG_WIN="$(larp_to_wine_path "$ACTUAL_LOG")"
+  else
+    : > "$ACTUAL_LOG"
+  fi
+  ln -sfn "logs/$(basename "$ACTUAL_LOG")" "$LOCAL_DATA_DIR/play.log"
+else
+  : > "$ACTUAL_LOG"
+fi
+
+{
+  printf '[launcher] proton=%s\n' "$PROTONPATH"
+  printf '[launcher] gpu=%s netns=%s sdl_disable_udev=%s\n' "$GPU_VENDOR" "$NETNS_MODE" "${SDL_JOYSTICK_DISABLE_UDEV:-unset}"
+  printf '[launcher] vkd3d_config=%s glibc_tunables=%s disable_lsfgvk=%s\n' "${VKD3D_CONFIG:-unset}" "$GLIBC_TUNABLES" "$DISABLE_LSFGVK"
+  printf '[launcher] larp_exe=%s\n' "$LARP_EXE"
+  printf '[launcher] game_exe=%s\n' "$GAME_EXE"
+} >> "$ACTUAL_LOG"
+
+LAUNCH_LOG_LINE="$(wc -l < "$ACTUAL_LOG")"
 
 BATCH_ARGS=()
 for arg in "${RUN_ARGS[@]}"; do
@@ -288,12 +620,12 @@ for arg in "${RUN_ARGS[@]}"; do
   fi
 done
 
-BATCH_FILE="$(mktemp -p "$LARP_LINUX_CACHE" larp-launch.XXXXXX.cmd)"
+BATCH_FILE="$(mktemp -p "$LOCAL_CACHE_DIR" larp-launch.XXXXXX.cmd)"
 BATCH_WIN="$(larp_to_wine_path "$BATCH_FILE")"
 
 cat > "$BATCH_FILE" <<EOF
 @echo off
-"$LARP_EXE_WIN" ${BATCH_ARGS[*]} > "$LOG_WIN" 2>&1
+"$LARP_EXE_WIN" ${BATCH_ARGS[*]} >> "$LOG_WIN" 2>&1
 set LARP_RC=%ERRORLEVEL%
 echo [larp exited with code %LARP_RC%] >> "$LOG_WIN"
 exit /b %LARP_RC%
@@ -310,21 +642,59 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ "$NO_TAIL" -eq 0 ]]; then
-  tail -n +1 -f "$LARP_LINUX_LOG" &
+  tail -n +1 -f "$ACTUAL_LOG" &
   TAIL_PID=$!
 fi
 
+START_TS="$(date +%s)"
 set +e
-umu-run cmd /c "$BATCH_WIN"
+"${NETNS_CMD[@]}" umu-run cmd /c "$BATCH_WIN"
 UMU_RC=$?
 set -e
+ELAPSED="$(( $(date +%s) - START_TS ))"
 
 sleep 0.2
-LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$LARP_LINUX_LOG" | tail -n 1 | tr -d '\r')"
+LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$ACTUAL_LOG" | tail -n 1 | tr -d '\r')"
 
+FINAL_RC=0
 if [[ "$UMU_RC" -ne 0 ]]; then
-  exit "$UMU_RC"
+  FINAL_RC="$UMU_RC"
+elif [[ -n "$LARP_RC" && "$LARP_RC" -ne 0 ]]; then
+  FINAL_RC="$LARP_RC"
 fi
-if [[ -n "$LARP_RC" && "$LARP_RC" -ne 0 ]]; then
-  exit "$LARP_RC"
+
+if [[ "$FINAL_RC" -ne 0 ]]; then
+  RUN_LOG="$(tail -n +"$((LAUNCH_LOG_LINE + 1))" -- "$ACTUAL_LOG" || true)"
+  RUN_LINE_COUNT="$(printf '%s\n' "$RUN_LOG" | wc -l)"
+  {
+    printf '\n================================================================\n'
+    printf 'ERROR: larp failed (umu_rc=%s, larp_rc=%s) after %ss\n' "$UMU_RC" "${LARP_RC:-unknown}" "$ELAPSED"
+    printf 'Proton: %s | GPU: %s | NetNS: %s\n' "$(basename "$PROTONPATH")" "$GPU_VENDOR" "$NETNS_MODE"
+    printf -- '----------------------------------------------------------------\n'
+    if [[ -z "$RUN_LOG" ]]; then
+      printf '(no output captured from larp.exe)\n'
+    elif [[ "$RUN_LINE_COUNT" -le 20 ]]; then
+      printf '%s\n' "$RUN_LOG"
+    else
+      ERR_LINES="$(printf '%s\n' "$RUN_LOG" | grep -E -i 'err:module:|err:seh:|err:vulkan:|err:ntdll:|err:winediag:|ERROR|FATAL|panic|status c000|not found|failed to|cannot open' | tail -n 10 || true)"
+      if [[ -n "$ERR_LINES" ]]; then
+        printf 'Key error lines:\n%s\n' "$ERR_LINES"
+        printf -- '----------------------------------------------------------------\n'
+      fi
+      printf 'Last 12 lines of log:\n%s\n' "$(printf '%s\n' "$RUN_LOG" | tail -n 12)"
+    fi
+    if grep -qE 'c0000135|import_dll' <<< "$RUN_LOG"; then
+      printf -- '----------------------------------------------------------------\n'
+      printf 'Hint: Missing Windows DLL (0xc0000135). Check import_dll lines above or run linux/setup.sh.\n'
+    elif grep -qE '0x80000003|-2147483645' <<< "$RUN_LOG"; then
+      printf -- '----------------------------------------------------------------\n'
+      printf 'Hint: Breakpoint assert (0x80000003); ensure resolution stays default in settings.ini (4K backbuffer arena).\n'
+    elif [[ "$NETNS_MODE" == "isolated" && "$ELAPSED" -lt 10 ]]; then
+      printf -- '----------------------------------------------------------------\n'
+      printf 'Hint: Failed quickly inside isolated network namespace; run linux/setup.sh or retry with --no-netns (or LARP_NO_NETNS=1).\n'
+    fi
+    printf 'Full log: %s\n' "$ACTUAL_LOG"
+    printf '================================================================\n'
+  } >&2
+  exit "$FINAL_RC"
 fi
