@@ -126,7 +126,11 @@ pub fn run(
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected
+    //   LARP_PROMPTS=auto (default), chosen once at start:
+    //     LARP_CONTROLS=mnk                      -> keyboard key caps
+    //     a DualSense/DS4 pad is connected       -> PlayStation prompts
+    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
+    //     no controller at all                   -> keyboard key caps
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
@@ -137,12 +141,12 @@ pub fn run(
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ if !larp_hle::modules::ps5_icons::has_gfx_override()
-                && larp_hle::modules::gameinput::playstation_pad_present() =>
-            {
-                Some(larp_game::prompts::Style::PlayStation)
-            }
-            _ => None,
+            // A replacement icon movie (LARP_DUALSENSE_ICONS_PATH) already draws
+            // PlayStation symbols in the stock Xbox frames.
+            _ => auto_prompt_style().filter(|&style| {
+                style != larp_game::prompts::Style::PlayStation
+                    || !larp_hle::modules::ps5_icons::has_gfx_override()
+            }),
         };
         if let Some(style) = style {
             let label = match style {
@@ -232,6 +236,9 @@ pub fn run(
         larp_loader::pad_effects::install(sony_hooks_known, image.base(), image_size);
         larp_loader::haptics::install(sony_hooks_known, image.base(), image_size);
     }
+    // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -303,11 +310,11 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 }
 
 /// Unless `LARP_UPSCALER=off`: the title's FidelityFX upscaler is answered
-/// by DLSS or FSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
+/// by DLSS, FSR or DittoSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
-/// hooks, the imports, NGX and AMD's runtime on the host device); each of
-/// the two missing is said, and with neither the title is left as it is.
+/// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
+/// each one missing is said, and with none the title is left as it is.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     if !dlss::wanted() {
@@ -334,7 +341,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
-    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", larp_hle::fsr::prepare())] {
+    let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
+    for (upscaler, name, prepared) in [
+        (dlss::DLSS, "DLSS", dlss::prepare()),
+        (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
+        (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
+    ] {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -347,7 +359,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS nor FSR is there");
+        not_used("neither DLSS, FSR nor DittoSR is there");
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -498,5 +510,92 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+/// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
+/// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
+/// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
+/// prompts (`None`).
+fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
+    use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
+    let mode = gameinput::mouse::controls_mode();
+    let style = pick_prompt_style(
+        mode,
+        gameinput::playstation_pad_present,
+        gameinput::xinput_pad_present,
+    );
+    tracing::info!(
+        controls = match mode {
+            ControlsMode::Mnk => "mnk",
+            ControlsMode::Pad => "pad",
+            ControlsMode::Auto => "auto",
+        },
+        style = match style {
+            Some(larp_game::prompts::Style::KeyCaps) => "key caps",
+            Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
+            None => "Xbox",
+        },
+        "prompts: LARP_PROMPTS=auto picked the button style"
+    );
+    style
+}
+
+/// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
+/// (an empty XInput slot is slow to answer).
+fn pick_prompt_style(
+    mode: larp_hle::modules::gameinput::mouse::ControlsMode,
+    playstation_pad: impl FnOnce() -> bool,
+    xinput_pad: impl FnOnce() -> bool,
+) -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::mouse::ControlsMode;
+    if mode == ControlsMode::Mnk {
+        Some(Style::KeyCaps)
+    } else if playstation_pad() {
+        Some(Style::PlayStation)
+    } else if mode == ControlsMode::Pad || xinput_pad() {
+        None
+    } else {
+        Some(Style::KeyCaps)
+    }
+}
+
+#[cfg(test)]
+mod prompt_style_tests {
+    use super::pick_prompt_style;
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::mouse::ControlsMode;
+
+    #[test]
+    fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
+        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn playstation_pad_shows_playstation_symbols() {
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
+    }
+
+    #[test]
+    fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
+    }
+
+    #[test]
+    fn no_controller_shows_key_caps() {
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn mnk_never_asks_about_pads() {
+        let style = pick_prompt_style(
+            ControlsMode::Mnk,
+            || panic!("PlayStation check asked"),
+            || panic!("XInput check asked"),
+        );
+        assert_eq!(style, Some(Style::KeyCaps));
     }
 }

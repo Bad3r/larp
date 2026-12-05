@@ -50,6 +50,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod slfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
@@ -84,6 +85,7 @@ pub mod list;
 mod loopreport;
 pub mod object;
 pub mod overlay;
+mod output_mode;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -113,6 +115,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
@@ -127,6 +130,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, name_build, on_every_report, on_failure, on_frame_thread, on_report, on_wine};
+pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
