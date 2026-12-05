@@ -255,6 +255,18 @@ elif [[ -d "$LOCAL_DATA_DIR/data/dualsense-icons" ]]; then
   export LARP_DUALSENSE_ICONS_PATH
 fi
 
+# larp.exe reads LARP_CONTROLS_INI as a Windows path.
+if [[ -n "${LARP_CONTROLS_INI:-}" && "$LARP_CONTROLS_INI" != [A-Za-z]:* ]]; then
+  if [[ -f "$LARP_CONTROLS_INI" ]]; then
+    extra_pv_paths+=("$(dirname "$(larp_abspath "$LARP_CONTROLS_INI")")")
+    LARP_CONTROLS_INI="$(larp_to_wine_path "$LARP_CONTROLS_INI")"
+    export LARP_CONTROLS_INI
+  else
+    printf 'warning: LARP_CONTROLS_INI="%s" does not exist; ignoring.\n' "$LARP_CONTROLS_INI" >&2
+    unset LARP_CONTROLS_INI
+  fi
+fi
+
 dlss_symlinks=()
 case "$GPU_VENDOR" in
   nvidia)
