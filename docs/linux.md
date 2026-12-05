@@ -167,7 +167,7 @@ All `LARP_*` variables below are allowlisted in `linux/run.sh` (short aliases fr
 | `LARP_SONY_PAD` | `1` (under Wine) | Direct-HID DualSense/DS4 stack via `Z:\dev\hidrawN` with RGB lightbar, adaptive triggers, and USB audio haptics; disables the XInput/HID `playstation.rs` hook to avoid contention. Set `0` to fall back to SDL3/XInput. |
 | `LARP_DUALSENSE_RUMBLE` | `1` | Set `0` to disable HID motor rumble while keeping 4-channel USB audio haptics on DualSense. |
 | `LARP_HAPTICS_GAIN_DB` | `8.0` | DualSense 4-channel 48 kHz USB audio haptics gain in dB. |
-| `LARP_SPEAKER` | `1` | Route controller-speaker audio (phone, GPS, radio) to the DualSense internal speaker over USB (`0` keeps it on main audio). |
+| `LARP_SPEAKER` | `1` | Route controller-speaker audio (phone, GPS, radio) to the DualSense internal speaker over USB (`0` keeps it on main audio). Needs a DualSense on USB at launch; without one the audio stays on main audio. Unplugging it mid-session silences that audio until it returns. |
 | `LARP_SPEAKER_GAIN_DB` | `10` | DualSense internal-speaker gain in dB (also adjustable live in `F10` -> `Controller speaker volume`). |
 | `LARP_SPEAKER_SCANNER` | `0` | Set `1` to mirror police scanner audio to the DualSense speaker. |
 | `LARP_PAD_EFFECTS_LOG` | `0` | Set `1` to log decoded pad effect events. |
