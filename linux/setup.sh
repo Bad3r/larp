@@ -396,7 +396,7 @@ fi
 if [[ "${#missing_tools[@]}" -gt 0 ]]; then
   larp_reexec_in_nix "$REPO_ROOT" "$SCRIPT_PATH" "${ORIG_ARGS[@]}" || true
   printf 'error: missing required runtime tool(s): %s\n' "${missing_tools[*]}" >&2
-  printf 'Install them with your package manager or run: nix develop "path:%s"\n' "$REPO_ROOT" >&2
+  printf 'Install them with your package manager, run nix develop "path:%s", or set LARP_NIX_AUTO=1.\n' "$REPO_ROOT" >&2
   exit 1
 fi
 
