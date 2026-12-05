@@ -142,7 +142,12 @@ pub fn run(
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ => auto_prompt_style(),
+            // A replacement icon movie (LARP_DUALSENSE_ICONS_PATH) already draws
+            // PlayStation symbols in the stock Xbox frames.
+            _ => auto_prompt_style().filter(|&style| {
+                style != larp_game::prompts::Style::PlayStation
+                    || !larp_hle::modules::ps5_icons::has_gfx_override()
+            }),
         };
         if let Some(style) = style {
             let label = match style {
