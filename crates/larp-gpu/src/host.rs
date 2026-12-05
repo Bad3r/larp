@@ -14243,20 +14243,25 @@ impl Host {
             match display_mode.as_str() {
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
                     BORDERLESS_PENDING.store(true, Ordering::Release);
-                    if PostMessageW(
+                    match PostMessageW(
                         Some(hwnd),
                         WM_APP_BORDERLESS,
                         WPARAM(WM_APP_BORDERLESS_MAGIC),
                         LPARAM(0),
-                    )
-                    .is_err()
-                    {
-                        BORDERLESS_PENDING.store(false, Ordering::Release);
+                    ) {
+                        Ok(()) => tracing::info!(
+                            mode = %display_mode,
+                            "display mode: borderless fullscreen queued on window thread"
+                        ),
+                        Err(e) => {
+                            BORDERLESS_PENDING.store(false, Ordering::Release);
+                            tracing::warn!(
+                                mode = %display_mode,
+                                error = %e,
+                                "display mode: borderless fullscreen not queued; the window stays as it is (Alt+Enter switches it)"
+                            );
+                        }
                     }
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
                 }
                 _ => {}
             }
