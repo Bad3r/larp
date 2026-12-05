@@ -22,7 +22,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
+| `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard alongside any gamepad (needed when a keyboard advertises a HID gamepad interface, such as QMK/VIA Keychron boards); `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |
 | `LARP_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
 | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
@@ -70,6 +70,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `0` | Keeps breakable-glass shader `cad3ecfdcdcf2a7d` on AMD GPUs when `1` (skipped by default on AMD to prevent `amdxc64` crash). |
 | `LARP_LEAVE_OUT` | `<hash1>,<hash2>` | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. |
 | `LARP_PRELOAD_THREADS` | `low`, `medium`, `high`, `max`, `<1..32>` | `high` (75%) | Worker thread count for background shader/pipeline compilation. |
+| `LARP_SHADER_REPLACE` | `<dir>` | `Larp\bin\shader-replace` / `target/shader-replace` | Directory containing compiled **`.dxil`** replacement shaders (built by `linux/build.sh` on Linux; do not point at raw `.hlsl` sources). |
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |
@@ -92,6 +93,7 @@ Used by the Linux wrapper scripts (and stripped/translated cleanly before launch
 | `LARP_LINUX_CONFIG` | `~/.config/larp/linux.env` | Overrides path to the persistent Linux config file. |
 | `LARP_LINUX_GPU` | `auto` | Overrides GPU vendor detection (`auto`, `nvidia`, `amd`). |
 | `PROTONPATH` | auto-detected | Overrides the Steam Proton directory passed to `umu-run`. |
+| `WINEDLLOVERRIDES` | `dxgi=n,b;d3dcompiler_47=n,b` | Prepended by `linux/run.sh` (unless already specified) so DXVK `dxgi.dll` and native `d3dcompiler_47.dll` load instead of Wine builtins. |
 | `D3DCOMPILER_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in NuGet extraction of native x64 `d3dcompiler_47.dll` in `linux/setup.sh`. |
 | `DLSS_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in download of x64 `nvngx_dlss.dll` (`NVIDIA/DLSS` `v310.9.16`) in `linux/setup.sh`. |
 | `LARP_NO_NETNS` | `0` | Set `1` (or `--no-netns`) to disable `unshare --user --map-current-user --net` network isolation. |
