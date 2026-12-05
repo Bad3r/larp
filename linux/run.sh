@@ -191,9 +191,15 @@ export PROTONPATH="$PROTON_DIR"
 export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0}"
 export DISABLE_LSFGVK="${DISABLE_LSFGVK:-1}"
 
-if [[ ";${WINEDLLOVERRIDES:-};" != *";d3dcompiler_47="* ]]; then
-  export WINEDLLOVERRIDES="d3dcompiler_47=n,b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
-fi
+ensure_dll_override() {
+  local dll="$1" mode="$2"
+  if [[ ";${WINEDLLOVERRIDES:-};" != *";${dll}="* ]]; then
+    export WINEDLLOVERRIDES="${dll}=${mode}${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+  fi
+}
+
+ensure_dll_override d3dcompiler_47 n,b
+ensure_dll_override dxgi n,b
 
 # Map short aliases (matching larp-linux) when LARP_* counterparts are unset.
 map_short_alias() {
@@ -291,12 +297,8 @@ case "$GPU_VENDOR" in
           larp_install_if_changed "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll" "$SYS32/$vkd_dll" 1
         fi
       done
-      if [[ ";${WINEDLLOVERRIDES:-};" != *";d3d12="* ]]; then
-        export WINEDLLOVERRIDES="d3d12=n,b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
-      fi
-      if [[ ";${WINEDLLOVERRIDES:-};" != *";d3d12core="* ]]; then
-        export WINEDLLOVERRIDES="d3d12core=n,b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
-      fi
+      ensure_dll_override d3d12 n,b
+      ensure_dll_override d3d12core n,b
     elif [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" || -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
       printf 'error: incomplete %s (need both 64-bit d3d12.dll and d3d12core.dll).\n' "$LOCAL_VKD3D_CUSTOM_DIR" >&2
       exit 1
@@ -603,7 +605,8 @@ fi
 {
   printf '[launcher] proton=%s\n' "$PROTONPATH"
   printf '[launcher] gpu=%s netns=%s sdl_disable_udev=%s\n' "$GPU_VENDOR" "$NETNS_MODE" "${SDL_JOYSTICK_DISABLE_UDEV:-unset}"
-  printf '[launcher] vkd3d_config=%s glibc_tunables=%s disable_lsfgvk=%s\n' "${VKD3D_CONFIG:-unset}" "$GLIBC_TUNABLES" "$DISABLE_LSFGVK"
+  printf '[launcher] vkd3d_config=%s winedlloverrides=%s glibc_tunables=%s disable_lsfgvk=%s\n' \
+    "${VKD3D_CONFIG:-unset}" "${WINEDLLOVERRIDES:-unset}" "$GLIBC_TUNABLES" "$DISABLE_LSFGVK"
   printf '[launcher] larp_exe=%s\n' "$LARP_EXE"
   printf '[launcher] game_exe=%s\n' "$GAME_EXE"
 } >> "$ACTUAL_LOG"
@@ -689,6 +692,9 @@ if [[ "$FINAL_RC" -ne 0 ]]; then
     elif grep -qE '0x80000003|-2147483645' <<< "$RUN_LOG"; then
       printf -- '----------------------------------------------------------------\n'
       printf 'Hint: Breakpoint assert (0x80000003); ensure resolution stays default in settings.ini (4K backbuffer arena).\n'
+    elif grep -qE 'libvkd3d-1\.dll' <<< "$RUN_LOG"; then
+      printf -- '----------------------------------------------------------------\n'
+      printf 'Hint: Crash inside libvkd3d-1.dll. Ensure DXVK dxgi is active (WINEDLLOVERRIDES="dxgi=n,b;d3dcompiler_47=n,b").\n'
     elif [[ "$NETNS_MODE" == "isolated" && "$ELAPSED" -lt 10 ]]; then
       printf -- '----------------------------------------------------------------\n'
       printf 'Hint: Failed quickly inside isolated network namespace; run linux/setup.sh or retry with --no-netns (or LARP_NO_NETNS=1).\n'
