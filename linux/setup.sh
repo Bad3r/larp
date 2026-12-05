@@ -114,7 +114,7 @@ download_pinned() {
   mkdir -p "$(dirname "$out")"
 
   if [[ ! -f "$out" ]] || [[ "$(larp_sha256_of "$out" 2>/dev/null || true)" != "$want" ]]; then
-    printf 'Downloading %s...\n' "$url"
+    printf 'Downloading %s...\n' "$url" >&2
     if command -v curl >/dev/null 2>&1; then
       curl -fL --retry 3 --connect-timeout 20 -o "$part" "$url" || { rm -f "$part"; return 1; }
     elif command -v wget >/dev/null 2>&1; then
@@ -301,6 +301,10 @@ EOF
   fi
 
   if [[ -n "$NATIVE_SRC" ]]; then
+    if [[ ! -f "$NATIVE_SRC" ]] || ! larp_is_pe64 "$NATIVE_SRC" || larp_is_wine_builtin "$NATIVE_SRC"; then
+      printf 'error: %s is not a valid native x64 d3dcompiler_47.dll.\n' "$NATIVE_SRC" >&2
+      exit 1
+    fi
     if [[ ! -f "$MANAGED_D3DCOMPILER" && ! -e "$SAVED_D3DCOMPILER" && -f "$PREFIX_D3DCOMPILER" && ! -L "$PREFIX_D3DCOMPILER" ]]; then
       if ! cmp -s "$NATIVE_SRC" "$PREFIX_D3DCOMPILER"; then
         mv -f "$PREFIX_D3DCOMPILER" "$SAVED_D3DCOMPILER"
