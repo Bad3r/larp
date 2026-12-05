@@ -6317,7 +6317,10 @@ impl State {
             return;
         }
         let listed = crate::capture::listed(crate::queue::presented() + 1);
-        let logged = listed || TRACED.fetch_add(1, Ordering::Relaxed) < 64;
+        let logged = listed || TRACED.load(Ordering::Relaxed) < 64 && TRACED.fetch_add(1, Ordering::Relaxed) < 64;
+        if !logged && FRAME.lock().unwrap_or_else(|e| e.into_inner()).len() >= 256 {
+            return;
+        }
         let targets: Vec<String> = self
             .targets
             .iter()
@@ -7565,13 +7568,18 @@ fn describe(view: Option<&View>) -> String {
         ),
         // The first four values, as a colour rectangle's constants are.
         Some(View::Constant(address, size))
-            if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
+            if *size >= 16
+                && !crate::regions::touches_taken(*address as usize, 16)
+                && crate::texture::committed(*address as *const u8, 16) =>
         {
             // Read through the kernel, not in place.
             let mut bytes = [0u8; 16];
             crate::host::read_into(*address as *const u8, &mut bytes);
             let v: [f32; 4] = std::array::from_fn(|i| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap_or_default()));
             format!("Constant({address:#x}, {size}) {v:?}")
+        }
+        Some(View::Constant(address, size)) if *size >= 16 && crate::regions::touches_taken(*address as usize, 16) => {
+            format!("Constant({address:#x}, {size}) (GPU-owned)")
         }
         Some(v) => format!("{v:?}").chars().take(60).collect(),
     }
