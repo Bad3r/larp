@@ -133,7 +133,9 @@ pub fn run(
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ if larp_hle::modules::gameinput::playstation_pad_present() => {
+            _ if !larp_hle::modules::ps5_icons::has_gfx_override()
+                && larp_hle::modules::gameinput::playstation_pad_present() =>
+            {
                 Some(larp_game::prompts::Style::PlayStation)
             }
             _ => None,
