@@ -217,7 +217,15 @@ LOCAL_DATA_DIR="$LARP_LINUX_DATA"
 LOCAL_CACHE_DIR="$LARP_LINUX_CACHE"
 LOCAL_DLSS_DIR="$LARP_LINUX_DLSS_DIR"
 LOCAL_LOG_CFG="$LARP_LINUX_LOG"
-LOCAL_VKD3D_CUSTOM_DIR="${LARP_VKD3D_PROTON_DIR:-$LOCAL_DATA_DIR/vkd3d-proton}"
+# The patched vkd3d-proton for AMD: LARP_VKD3D_PROTON_DIR, else a build of your own in
+# $LOCAL_DATA_DIR/vkd3d-proton, else the one shipped in linux/vkd3d-proton.
+if [[ -n "${LARP_VKD3D_PROTON_DIR:-}" ]]; then
+  LOCAL_VKD3D_CUSTOM_DIR="$LARP_VKD3D_PROTON_DIR"
+elif [[ -e "$LOCAL_DATA_DIR/vkd3d-proton/d3d12.dll" || -e "$LOCAL_DATA_DIR/vkd3d-proton/d3d12core.dll" ]]; then
+  LOCAL_VKD3D_CUSTOM_DIR="$LOCAL_DATA_DIR/vkd3d-proton"
+else
+  LOCAL_VKD3D_CUSTOM_DIR="$SCRIPT_DIR/vkd3d-proton"
+fi
 SYS32="$(larp_wine_system32_dir)"
 
 if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
