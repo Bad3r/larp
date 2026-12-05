@@ -1163,14 +1163,49 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
             false
         };
-        let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
-            p.blocks[x]
-                .insts
-                .iter()
-                .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
-        });
+        let mut tainted: HashSet<Value> = HashSet::new();
+        for x in (0..n).filter(|&x| inside[x]) {
+            for inst in &p.blocks[x].insts {
+                if inst.name().starts_with("v_readfirstlane") || inst.name().starts_with("v_readlane") {
+                    tainted.extend(inst.writes.iter().map(|w| w.1));
+                }
+            }
+        }
+        if !tainted.is_empty() {
+            loop {
+                let mut changed = false;
+                for x in (0..n).filter(|&x| inside[x]) {
+                    for phi in &p.blocks[x].phis {
+                        if !tainted.contains(&phi.value) && phi.args.iter().any(|a| tainted.contains(a)) {
+                            tainted.insert(phi.value);
+                            changed = true;
+                        }
+                    }
+                    for inst in &p.blocks[x].insts {
+                        if inst.reads.iter().any(|r| tainted.contains(&r.1)) {
+                            for w in &inst.writes {
+                                if tainted.insert(w.1) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        let reads_lanes_branch = !tainted.is_empty()
+            && (0..n).filter(|&x| inside[x]).any(|x| {
+                matches!(p.blocks[x].exit, Exit::Branch { .. })
+                    && p.blocks[x]
+                        .insts
+                        .last()
+                        .is_some_and(|last| last.reads.iter().any(|r| tainted.contains(&r.1)))
+            });
         let start: State = (first, b, facts);
-        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
+        decided_cycle(start.clone()) || reads_lanes_branch && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
