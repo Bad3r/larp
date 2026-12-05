@@ -335,6 +335,7 @@ dlss_symlinks=()
 # (patches/vkd3d-proton-wave32.patch) reads VKD3D_FORCE_WAVE32.
 VKD3D_PROTON_USED="Proton's own"
 VKD3D_PROTON_WARNING=""
+VKD3D_PATCHED_DIR=""
 case "$GPU_VENDOR" in
   nvidia)
     export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
@@ -378,7 +379,8 @@ case "$GPU_VENDOR" in
       done
       ensure_dll_override d3d12 n,b
       ensure_dll_override d3d12core n,b
-      VKD3D_PROTON_USED="patched ($LOCAL_VKD3D_CUSTOM_DIR)"
+      VKD3D_PROTON_USED="patched ($LOCAL_VKD3D_CUSTOM_DIR), installed before Proton's prefix setup"
+      VKD3D_PATCHED_DIR="$LOCAL_VKD3D_CUSTOM_DIR"
     elif [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" || -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
       printf 'error: incomplete %s (need both 64-bit d3d12.dll and d3d12core.dll).\n' "$LOCAL_VKD3D_CUSTOM_DIR" >&2
       exit 1
@@ -748,6 +750,18 @@ ELAPSED="$(( $(date +%s) - START_TS ))"
 
 sleep 0.2
 LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$ACTUAL_LOG" | tail -n 1 | tr -d '\r')"
+
+# Proton's prefix setup copies its own d3d12.dll and d3d12core.dll into system32 on every
+# run, after the patched build was installed above: say which build the run really had.
+if [[ -n "$VKD3D_PATCHED_DIR" && -d "$SYS32" ]]; then
+  if cmp -s -- "$VKD3D_PATCHED_DIR/d3d12.dll" "$SYS32/d3d12.dll" \
+      && cmp -s -- "$VKD3D_PATCHED_DIR/d3d12core.dll" "$SYS32/d3d12core.dll"; then
+    printf '[launcher] vkd3d-proton in the prefix after the run: patched\n' >> "$ACTUAL_LOG"
+  else
+    printf '[launcher] vkd3d-proton in the prefix after the run: not the patched build (Proton replaced it)\n' >> "$ACTUAL_LOG"
+    printf 'warning: Proton replaced the patched vkd3d-proton from %s in the prefix, so this run did not use it.\n' "$VKD3D_PATCHED_DIR" >&2
+  fi
+fi
 
 FINAL_RC=0
 if [[ "$UMU_RC" -ne 0 ]]; then
