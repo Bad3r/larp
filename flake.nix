@@ -9,9 +9,11 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
+      toolchainChannel = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
     in
     {
       devShells.${system}.default = pkgs.mkShell {
+        # pkgs.mkShell already provides stdenv.cc for host build.rs and proc-macro crates.
         packages = [
           pkgs.cargo-xwin
           # Unwrapped clang avoids injecting Linux glibc headers into clang-cl while
@@ -24,10 +26,11 @@
           pkgs.unzip
           pkgs.util-linux
           pkgs.curl
+          pkgs.shellcheck
         ];
 
         shellHook = ''
-          export RUSTUP_TOOLCHAIN="''${RUSTUP_TOOLCHAIN:-1.98.1}"
+          export RUSTUP_TOOLCHAIN="''${RUSTUP_TOOLCHAIN:-${toolchainChannel}}"
         '';
       };
     };
