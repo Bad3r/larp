@@ -193,15 +193,16 @@ ask_value() {
 upsert_env_var() {
   local file="$1" key="$2" val="$3" escaped tmp line replaced=0
   mkdir -p "$(dirname "$file")"
-  escaped="${val//\\/\\\\}"
-  escaped="${escaped//\"/\\\"}"
+  # Single quotes: the file is sourced, so \$, backticks and \$(...) in a
+  # value must stay literal. An embedded ' becomes '\''.
+  escaped="${val//\'/\'\\\'\'}"
   tmp="$(mktemp "${file}.tmp.XXXXXX")"
   CLEANUP+=("$tmp")
   if [[ -f "$file" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
       if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?${key}= ]]; then
         if [[ "$replaced" -eq 0 ]]; then
-          printf '%s="%s"\n' "$key" "$escaped" >> "$tmp"
+          printf "%s='%s'\n" "$key" "$escaped" >> "$tmp"
           replaced=1
         fi
       else
@@ -210,7 +211,7 @@ upsert_env_var() {
     done < "$file"
   fi
   if [[ "$replaced" -eq 0 ]]; then
-    printf '%s="%s"\n' "$key" "$escaped" >> "$tmp"
+    printf "%s='%s'\n" "$key" "$escaped" >> "$tmp"
   fi
   mv -f "$tmp" "$file"
 }
