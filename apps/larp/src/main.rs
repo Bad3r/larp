@@ -20,6 +20,7 @@ mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
+mod stamp;
 mod startup_report;
 mod subrender;
 mod translate;
@@ -62,7 +63,7 @@ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimallo
 #[derive(Parser)]
 #[command(
     name = "larp",
-    version,
+    version = stamp::VERSION,
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
