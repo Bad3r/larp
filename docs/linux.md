@@ -156,10 +156,19 @@ Once configured, you can start the game simply with:
 ### AMD (Mesa RADV)
 
 - Defaults `AMD_VULKAN_ICD=RADV`, `VKD3D_CONFIG=pipeline_library_app_cache,dxr11,no_descriptor_heap`, and `VKD3D_FORCE_WAVE32=1`.
-- Two patches under [patches/](../patches) can be applied when building custom 64-bit `vkd3d-proton` (`d3d12.dll` + `d3d12core.dll`) for RADV:
+- [linux/vkd3d-proton/](../linux/vkd3d-proton) ships a prebuilt 64-bit `d3d12.dll` and `d3d12core.dll`, which `linux/run.sh` installs into the prefix on AMD. They are [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) at commit `71cae091b065` (its `subprojects/dxil-spirv` at `b540c8a2484e`) with the two patches under [patches/](../patches), taken from larp-linux; vkd3d-proton is under the LGPL 2.1 ([linux/vkd3d-proton/LICENSE](../linux/vkd3d-proton/LICENSE)):
   - [patches/vkd3d-proton-wave32.patch](../patches/vkd3d-proton-wave32.patch): honors `VKD3D_FORCE_WAVE32=1` by capping `WaveLaneCountMax` to `32` so compute shaders stay active.
   - [patches/dxil-spirv-typed-uav-coherence.patch](../patches/dxil-spirv-typed-uav-coherence.patch): preserves typed UAV coherence across workgroup barriers to avoid skinning/face-network artifacts.
-- Place your compiled 64-bit `d3d12.dll` and `d3d12core.dll` in `$LARP_LINUX_DATA/vkd3d-proton/` (or set `LARP_VKD3D_PROTON_DIR`), and optional `amdxcffx64.dll` for FSR 4 in `$LARP_LINUX_DATA/fsr4/` or `$LARP_LINUX_DATA/fsr/`. `linux/run.sh` installs them atomically into the prefix.
+- To use a build of your own instead, check out that commit with its submodules, apply `patches/vkd3d-proton-wave32.patch` at the top and `patches/dxil-spirv-typed-uav-coherence.patch` in `subprojects/dxil-spirv`, then build:
+
+  ```bash
+  meson setup --cross-file build-win64.txt --buildtype release --strip \
+    --prefix "$PWD/inst" --bindir x64 --libdir x64 build-x64
+  ninja -C build-x64 install
+  ```
+
+  Place the resulting `inst/x64/d3d12.dll` and `d3d12core.dll` in `$LARP_LINUX_DATA/vkd3d-proton/` (or set `LARP_VKD3D_PROTON_DIR`); either wins over the shipped build. Optional `amdxcffx64.dll` for FSR 4 goes in `$LARP_LINUX_DATA/fsr4/` or `$LARP_LINUX_DATA/fsr/`. `linux/run.sh` installs them atomically into the prefix.
+- The log's `[launcher] vkd3d-proton=` line says which build a run used: `patched (<dir>)` or `Proton's own`. Without the patched build `VKD3D_FORCE_WAVE32` does nothing; the log says so, and an AMD run warns.
 - If you supply `amd_fidelityfx_loader_dx12.dll` and point `LARP_FSR_PATH` at its folder (as a `Z:\...` Windows path), `linux/run.sh` enables FSR upscaling automatically.
 
 ---
