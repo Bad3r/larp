@@ -7,6 +7,10 @@ SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 source "$SCRIPT_DIR/common.sh"
 
 REPO_ROOT="$(larp_repo_root)"
+# The Mesa cache variables as the caller passed them, before linux.env can set its own
+# (see FROM_STEAM below).
+CALLER_MESA_DIR="${MESA_SHADER_CACHE_DIR-}"
+CALLER_MESA_MAX="${MESA_SHADER_CACHE_MAX_SIZE-}"
 larp_load_config "$REPO_ROOT"
 
 DRY_RUN=0
@@ -287,6 +291,33 @@ larp_dll_overrides() {
 WINEDLLOVERRIDES="$(larp_dll_overrides "${WINEDLLOVERRIDES:-}")"
 export WINEDLLOVERRIDES
 
+# Started from a Steam shortcut, Steam adds its Fossilize capture layer and points Mesa's
+# shader cache at its own directory and size. The layer records each of the ~83,600
+# pipelines larp.exe recreates on every start, a dump nothing here reads, and costs CPU per
+# pipeline: it is always off. Steam's cache variables are dropped unless
+# LARP_KEEP_STEAM_MESA_CACHE=1 keeps them. Steam's own variables show that Steam started
+# the launcher; cache variables set for a start from a terminal or in linux.env are the user's and stay.
+FROM_STEAM=0
+if [[ -n "${SteamGameId:-}${SteamAppId:-}${SteamEnv:-}${ENABLE_VK_LAYER_VALVE_steam_fossilize_1:-}" ]] \
+  || compgen -v STEAM_FOSSILIZE_ >/dev/null; then
+  FROM_STEAM=1
+fi
+export DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1
+while IFS= read -r fossilize_var; do
+  unset "$fossilize_var"
+done < <(compgen -v STEAM_FOSSILIZE_ || true)
+if [[ "$FROM_STEAM" -eq 1 && "${LARP_KEEP_STEAM_MESA_CACHE:-0}" != "1" ]]; then
+  # A value linux.env set is the user's, not Steam's.
+  if [[ "${MESA_SHADER_CACHE_DIR-}" == "$CALLER_MESA_DIR" ]]; then
+    unset MESA_SHADER_CACHE_DIR
+  fi
+  if [[ "${MESA_SHADER_CACHE_MAX_SIZE-}" == "$CALLER_MESA_MAX" ]]; then
+    unset MESA_SHADER_CACHE_MAX_SIZE
+  fi
+fi
+export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$LOCAL_CACHE_DIR/mesa}"
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
+
 # Map short aliases (matching larp-linux) when LARP_* counterparts are unset.
 map_short_alias() {
   local short_name="$1" larp_name="$2"
@@ -467,6 +498,7 @@ declare -A LARP_LAUNCHER_VARS=(
   [LARP_GAME_EXE]=1
   [LARP_HOME]=1
   [LARP_IN_NIX_SHELL]=1
+  [LARP_KEEP_STEAM_MESA_CACHE]=1
   [LARP_LINUX_CACHE]=1
   [LARP_LINUX_CONFIG]=1
   [LARP_LINUX_DATA]=1
@@ -662,6 +694,8 @@ GLIBC_TUNABLES:               $GLIBC_TUNABLES
 DISABLE_LSFGVK:               $DISABLE_LSFGVK
 VKD3D_CONFIG:                 ${VKD3D_CONFIG:-}
 VKD3D_FORCE_WAVE32:           ${VKD3D_FORCE_WAVE32:-}
+MESA_SHADER_CACHE_DIR:        $MESA_SHADER_CACHE_DIR
+MESA_SHADER_CACHE_MAX_SIZE:   $MESA_SHADER_CACHE_MAX_SIZE
 WINEDLLOVERRIDES:             ${WINEDLLOVERRIDES:-}
 PROTONPATH:                   $PROTONPATH
 WINEPREFIX:                   $WINEPREFIX
