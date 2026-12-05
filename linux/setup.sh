@@ -9,30 +9,43 @@ source "$SCRIPT_DIR/common.sh"
 REPO_ROOT="$(larp_repo_root)"
 larp_load_config "$REPO_ROOT"
 
+CONFIG_FILE="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
 CHECK_ONLY=0
+NON_INTERACTIVE=0
 SKIP_D3DCOMPILER=0
 FORCE_D3DCOMPILER=0
 ACCEPT_D3DCOMPILER_LICENSE="${D3DCOMPILER_ACCEPT_LICENSE:-0}"
 D3DCOMPILER_PATH_ARG="${D3DCOMPILER_47:-}"
+SKIP_DLSS=0
+FORCE_DLSS=0
+ACCEPT_DLSS_LICENSE="${DLSS_ACCEPT_LICENSE:-0}"
 DLSS_SOURCE_ARG=""
 
 D3DCOMPILER_VERSION="${D3DCOMPILER_VERSION:-10.0.26100.7705}"
 D3DCOMPILER_SHA256="${D3DCOMPILER_SHA256:-ff455660bee071a744715a9665666fa29c07681579d3d815959a9eec5a556424}"
 D3DCOMPILER_URL="${D3DCOMPILER_URL:-https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/$D3DCOMPILER_VERSION/microsoft.windows.sdk.cpp.$D3DCOMPILER_VERSION.nupkg}"
 
+DLSS_VERSION="${DLSS_VERSION:-v310.9.16}"
+DLSS_SHA256="${DLSS_SHA256:-d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e}"
+DLSS_URL="${DLSS_URL:-https://github.com/NVIDIA/DLSS/raw/$DLSS_VERSION/lib/Windows_x86_64/rel/nvngx_dlss.dll}"
+
 usage() {
   cat <<'EOF'
 Usage: linux/setup.sh [options]
 
-Prepare runtime directories, Proton prefix, native d3dcompiler_47.dll (for host ray tracing),
-and optional NVIDIA DLSS symlinks outside the larp repository.
+Interactive guided setup (when run in a terminal) or scripted setup for
+runtime directories, Proton prefix, native d3dcompiler_47.dll (host ray tracing),
+and optional NVIDIA DLSS (nvngx_dlss.dll + driver links) outside the larp repository.
 
 Options:
   --check                        Check current Linux setup status without modifying anything
-  --dlss-dir <dir>               Copy/symlink user-provided nvngx_dlss.dll from <dir>
+  --non-interactive              Do not prompt interactively; use flags/env defaults only
+  --dlss-dir <dir>               Symlink/install user-provided nvngx_dlss.dll from <dir>
+  --accept-dlss-license          Accept NVIDIA RTX SDKs license and fetch x64 nvngx_dlss.dll
+  --skip-dlss                    Skip NVIDIA DLSS setup
+  --force-dlss                   Reinstall nvngx_dlss.dll even if already present
   --d3dcompiler <path>           Install a user-provided 64-bit native d3dcompiler_47.dll
-  --accept-d3dcompiler-license   Accept the Microsoft Windows SDK license (https://aka.ms/WinSDKLicenseURL)
-                                 and extract x64 d3dcompiler_47.dll from the pinned NuGet package
+  --accept-d3dcompiler-license   Accept the Microsoft Windows SDK license and extract x64 d3dcompiler_47.dll
   --skip-d3dcompiler             Skip installation of native d3dcompiler_47.dll
   --force-d3dcompiler            Reinstall native d3dcompiler_47.dll even if already present
   -h, --help                     Show this help message
@@ -46,6 +59,10 @@ while [[ $# -gt 0 ]]; do
       CHECK_ONLY=1
       shift
       ;;
+    --non-interactive)
+      NON_INTERACTIVE=1
+      shift
+      ;;
     --dlss-dir)
       if [[ $# -lt 2 ]]; then
         printf 'error: --dlss-dir requires a directory argument.\n' >&2
@@ -53,6 +70,18 @@ while [[ $# -gt 0 ]]; do
       fi
       DLSS_SOURCE_ARG="$2"
       shift 2
+      ;;
+    --accept-dlss-license)
+      ACCEPT_DLSS_LICENSE=1
+      shift
+      ;;
+    --skip-dlss)
+      SKIP_DLSS=1
+      shift
+      ;;
+    --force-dlss)
+      FORCE_DLSS=1
+      shift
       ;;
     --d3dcompiler)
       if [[ $# -lt 2 ]]; then
@@ -86,6 +115,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+IS_INTERACTIVE=0
+if [[ "$NON_INTERACTIVE" -eq 0 && "$CHECK_ONLY" -eq 0 && -t 0 && -t 1 ]]; then
+  IS_INTERACTIVE=1
+fi
+
 CLEANUP=()
 cleanup() {
   if [[ "${#CLEANUP[@]}" -gt 0 ]]; then
@@ -104,6 +138,98 @@ extract_tool() {
   else
     return 1
   fi
+}
+
+ask_yn() {
+  local prompt="$1" default="${2:-n}" suffix="[y/N]" reply=""
+  [[ "$default" == "y" ]] && suffix="[Y/n]"
+  while true; do
+    printf '%s %s ' "$prompt" "$suffix" >&2
+    if ! IFS= read -r reply; then
+      printf '\n' >&2
+      reply="$default"
+      break
+    fi
+    reply="${reply,,}"
+    reply="${reply#"${reply%%[![:space:]]*}"}"
+    reply="${reply%"${reply##*[![:space:]]}"}"
+    if [[ -z "$reply" ]]; then
+      reply="$default"
+      break
+    fi
+    case "$reply" in
+      y|yes) reply="y"; break ;;
+      n|no) reply="n"; break ;;
+      *) printf 'Please answer y or n.\n' >&2 ;;
+    esac
+  done
+  [[ "$reply" == "y" ]]
+}
+
+ask_value() {
+  local prompt="$1" default="${2:-}" reply=""
+  if [[ -n "$default" ]]; then
+    printf '%s [%s]: ' "$prompt" "$default" >&2
+  else
+    printf '%s: ' "$prompt" >&2
+  fi
+  if ! IFS= read -r reply; then
+    printf '\n' >&2
+    reply="$default"
+  fi
+  reply="${reply#"${reply%%[![:space:]]*}"}"
+  reply="${reply%"${reply##*[![:space:]]}"}"
+  if [[ -z "$reply" ]]; then
+    reply="$default"
+  fi
+  if [[ "$reply" == '~' ]]; then
+    reply="$HOME"
+  elif [[ "${#reply}" -ge 2 && "${reply:0:1}" == '~' && "${reply:1:1}" == '/' ]]; then
+    reply="$HOME/${reply:2}"
+  fi
+  printf '%s\n' "$reply"
+}
+
+upsert_env_var() {
+  local file="$1" key="$2" val="$3" escaped tmp line replaced=0
+  mkdir -p "$(dirname "$file")"
+  escaped="${val//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  tmp="$(mktemp "${file}.tmp.XXXXXX")"
+  CLEANUP+=("$tmp")
+  if [[ -f "$file" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?${key}= ]]; then
+        if [[ "$replaced" -eq 0 ]]; then
+          printf '%s="%s"\n' "$key" "$escaped" >> "$tmp"
+          replaced=1
+        fi
+      else
+        printf '%s\n' "$line" >> "$tmp"
+      fi
+    done < "$file"
+  fi
+  if [[ "$replaced" -eq 0 ]]; then
+    printf '%s="%s"\n' "$key" "$escaped" >> "$tmp"
+  fi
+  mv -f "$tmp" "$file"
+}
+
+resolve_game_exe_input() {
+  local cand="$1"
+  if [[ -f "$cand" ]]; then
+    larp_abspath "$cand"
+    return 0
+  elif [[ -d "$cand" ]]; then
+    if [[ -f "$cand/game_scarlett_master.exe" ]]; then
+      larp_abspath "$cand/game_scarlett_master.exe"
+      return 0
+    elif [[ -f "$cand/game/game_scarlett_master.exe" ]]; then
+      larp_abspath "$cand/game/game_scarlett_master.exe"
+      return 0
+    fi
+  fi
+  return 1
 }
 
 download_pinned() {
@@ -143,14 +269,14 @@ fetch_nuget_d3dcompiler() {
   local tmp="${cached_dll}.part.$$"
   local ok=0
 
+  if [[ "$ACCEPT_D3DCOMPILER_LICENSE" != "1" ]]; then
+    return 1
+  fi
+
   if larp_is_pe64 "$cached_dll" && ! larp_is_wine_builtin "$cached_dll" \
       && [[ "$(cat "$stamp" 2>/dev/null || true)" == "$D3DCOMPILER_SHA256" ]]; then
     printf '%s\n' "$cached_dll"
     return 0
-  fi
-
-  if [[ "$ACCEPT_D3DCOMPILER_LICENSE" != "1" ]]; then
-    return 1
   fi
 
   download_pinned "$D3DCOMPILER_URL" "$archive" "$D3DCOMPILER_SHA256" || return 1
@@ -179,6 +305,38 @@ fetch_nuget_d3dcompiler() {
 
   mv -f "$tmp" "$cached_dll"
   printf '%s\n' "$D3DCOMPILER_SHA256" > "$stamp"
+  printf '%s\n' "$cached_dll"
+}
+
+fetch_github_dlss() {
+  local cache_dir="$LARP_LINUX_CACHE/dlss"
+  local cached_dll="$cache_dir/nvngx_dlss.dll"
+  local stamp="$cache_dir/nvngx_dlss.dll.sha256"
+  local tmp="${cached_dll}.part.$$"
+
+  if [[ "$ACCEPT_DLSS_LICENSE" != "1" ]]; then
+    return 1
+  fi
+
+  if larp_is_pe64 "$cached_dll" && ! larp_is_wine_builtin "$cached_dll" \
+      && [[ "$(cat "$stamp" 2>/dev/null || true)" == "$DLSS_SHA256" ]]; then
+    printf '%s\n' "$cached_dll"
+    return 0
+  fi
+
+  mkdir -p "$cache_dir"
+  CLEANUP+=("$tmp")
+  rm -f "$tmp"
+  download_pinned "$DLSS_URL" "$tmp" "$DLSS_SHA256" || return 1
+
+  if ! larp_is_pe64 "$tmp" || larp_is_wine_builtin "$tmp"; then
+    rm -f "$tmp"
+    printf 'error: downloaded nvngx_dlss.dll from %s is not a valid 64-bit PE DLL\n' "$DLSS_URL" >&2
+    return 1
+  fi
+
+  mv -f "$tmp" "$cached_dll"
+  printf '%s\n' "$DLSS_SHA256" > "$stamp"
   printf '%s\n' "$cached_dll"
 }
 
@@ -222,10 +380,14 @@ missing_tools=()
 if ! command -v umu-run >/dev/null 2>&1; then
   missing_tools+=(umu-run)
 fi
-if [[ "$SKIP_D3DCOMPILER" -eq 0 && "$ACCEPT_D3DCOMPILER_LICENSE" == "1" ]]; then
+if [[ "$SKIP_D3DCOMPILER" -eq 0 && ( "$IS_INTERACTIVE" -eq 1 || "$ACCEPT_D3DCOMPILER_LICENSE" == "1" ) ]]; then
   if ! extract_tool >/dev/null 2>&1; then
     missing_tools+=(unzip)
   fi
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    missing_tools+=(curl)
+  fi
+elif [[ "$GPU_VENDOR" == "nvidia" && "$SKIP_DLSS" -eq 0 && ( "$IS_INTERACTIVE" -eq 1 || "$ACCEPT_DLSS_LICENSE" == "1" ) ]]; then
   if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
     missing_tools+=(curl)
   fi
@@ -244,12 +406,80 @@ if [[ -z "$PROTON_DIR" ]]; then
   exit 1
 fi
 
+if [[ "$IS_INTERACTIVE" -eq 1 ]]; then
+  printf '=== larp Linux Guided Setup ===\n'
+  printf '  GPU:      %s\n' "$GPU_VENDOR"
+  printf '  Proton:   %s\n' "$PROTON_DIR"
+  printf '  Data dir: %s\n' "$LARP_LINUX_DATA"
+  printf '  Config:   %s\n\n' "$CONFIG_FILE"
+
+  do_config=0
+  if [[ ! -f "$CONFIG_FILE" || -z "${LARP_GAME_EXE:-}" ]]; then
+    do_config=1
+  elif ask_yn "Configuration already exists at $CONFIG_FILE. Review or update it?" n; then
+    do_config=1
+  fi
+
+  if [[ "$do_config" -eq 1 ]]; then
+    chosen_game="${LARP_GAME_EXE:-}"
+    while true; do
+      game_input="$(ask_value 'Path to game_scarlett_master.exe or game folder (blank to skip)' "$chosen_game")"
+      if [[ -z "$game_input" ]]; then
+        chosen_game=""
+        break
+      fi
+      if resolved_game="$(resolve_game_exe_input "$game_input")"; then
+        chosen_game="$resolved_game"
+        break
+      fi
+      printf 'warning: could not find game_scarlett_master.exe at "%s".\n' "$game_input" >&2
+    done
+
+    chosen_home="${LARP_HOME:-$LARP_LINUX_DATA}"
+    while true; do
+      home_input="$(ask_value 'Runtime data/prefix directory outside repo (LARP_HOME)' "$chosen_home")"
+      if larp_is_inside_repo "$home_input" "$REPO_ROOT"; then
+        printf 'error: "%s" is inside the repo (%s); pick a directory outside because of .larp-root.\n' "$home_input" "$REPO_ROOT" >&2
+        continue
+      fi
+      chosen_home="$(larp_abspath "$home_input")"
+      break
+    done
+
+    if [[ "$chosen_home" != "${LARP_HOME:-$LARP_LINUX_DATA}" ]]; then
+      export LARP_HOME="$chosen_home"
+      export LARP_LINUX_DATA="$chosen_home"
+      export LARP_LINUX_CACHE="$chosen_home/cache"
+      export WINEPREFIX="$chosen_home/pfx"
+      export LARP_LINUX_DLSS_DIR="$chosen_home/dlss"
+      export LARP_LINUX_LOG="$chosen_home/play.log"
+    fi
+
+    display_default="y"
+    if [[ "${LARP_DISPLAY_MODE:-borderless}" == "windowed" ]]; then
+      display_default="n"
+    fi
+    chosen_display="windowed"
+    if ask_yn 'Start in borderless fullscreen by default (LARP_DISPLAY_MODE=borderless)?' "$display_default"; then
+      chosen_display="borderless"
+    fi
+
+    if [[ "$CONFIG_FILE" != "/dev/null" ]] && ask_yn "Save these settings to $CONFIG_FILE?" y; then
+      [[ -n "$chosen_game" ]] && upsert_env_var "$CONFIG_FILE" LARP_GAME_EXE "$chosen_game"
+      upsert_env_var "$CONFIG_FILE" LARP_HOME "$chosen_home"
+      upsert_env_var "$CONFIG_FILE" LARP_DISPLAY_MODE "$chosen_display"
+      printf 'Saved configuration to %s.\n\n' "$CONFIG_FILE"
+    fi
+  fi
+fi
+
 mkdir -p \
   "$LARP_LINUX_DATA/data" \
   "$LARP_LINUX_DATA/logs" \
   "$LARP_LINUX_DLSS_DIR" \
   "$WINEPREFIX" \
   "$LARP_LINUX_CACHE/d3dcompiler" \
+  "$LARP_LINUX_CACHE/dlss" \
   "$LARP_LINUX_CACHE/gl-shader-cache" \
   "$LARP_LINUX_CACHE/dstorage" \
   "$LARP_LINUX_CACHE/images" \
@@ -269,6 +499,7 @@ if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
   umu-run cmd /c exit 0
 fi
 
+# --- Native d3dcompiler_47.dll (host ray tracing) ---
 if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
   SYS32="$(larp_wine_system32_dir)"
   PREFIX_D3DCOMPILER="$SYS32/d3dcompiler_47.dll"
@@ -285,7 +516,30 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
   elif [[ "$FORCE_D3DCOMPILER" -eq 0 ]] && larp_has_native_d3dcompiler; then
     printf 'Native d3dcompiler_47.dll already present in %s.\n' "$SYS32"
   else
-    NATIVE_SRC="$(fetch_nuget_d3dcompiler || true)"
+    if [[ "$IS_INTERACTIVE" -eq 1 && "$ACCEPT_D3DCOMPILER_LICENSE" != "1" ]]; then
+      printf '\nNative x64 Microsoft d3dcompiler_47.dll is required for host ray tracing under Wine.\n'
+      if ask_yn "Download & extract it from Microsoft.Windows.SDK.CPP ($D3DCOMPILER_VERSION) via NuGet?" y; then
+        printf '  License: https://aka.ms/WinSDKLicenseURL\n'
+        if ask_yn 'Do you accept the Microsoft Windows SDK License Terms?' n; then
+          ACCEPT_D3DCOMPILER_LICENSE=1
+        fi
+      fi
+      if [[ "$ACCEPT_D3DCOMPILER_LICENSE" != "1" ]]; then
+        custom_d3d="$(ask_value 'Optional path to your own x64 d3dcompiler_47.dll (blank to skip)' '')"
+        if [[ -n "$custom_d3d" ]]; then
+          if ! larp_is_pe64 "$custom_d3d" || larp_is_wine_builtin "$custom_d3d"; then
+            printf 'warning: %s is not a native 64-bit PE d3dcompiler_47.dll; skipping.\n' "$custom_d3d" >&2
+          else
+            NATIVE_SRC="$(larp_abspath "$custom_d3d")"
+          fi
+        fi
+      fi
+    fi
+
+    if [[ -z "$NATIVE_SRC" ]]; then
+      NATIVE_SRC="$(fetch_nuget_d3dcompiler || true)"
+    fi
+
     if [[ -z "$NATIVE_SRC" ]]; then
       cat <<EOF
 note: native Microsoft d3dcompiler_47.dll is not installed in $SYS32.
@@ -316,7 +570,8 @@ EOF
   fi
 fi
 
-if [[ "$GPU_VENDOR" == "nvidia" ]]; then
+# --- NVIDIA DLSS (driver Wine DLLs + opt-in/user-supplied nvngx_dlss.dll) ---
+if [[ "$GPU_VENDOR" == "nvidia" && "$SKIP_DLSS" -eq 0 ]]; then
   nv_wine_dir="$(larp_find_nvidia_wine_dir || true)"
   if [[ -n "$nv_wine_dir" ]]; then
     for dll in nvngx_dlssg.dll nvngx_dlssd.dll; do
@@ -327,23 +582,73 @@ if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     done
   fi
 
+  DLSS_DEST="$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll"
   dlss_src="${DLSS_SOURCE_ARG:-${LARP_DLSS_SOURCE_DIR:-}}"
-  if [[ -n "$dlss_src" ]]; then
-    if [[ -f "$dlss_src/nvngx_dlss.dll" ]]; then
-      ln -sf "$(larp_abspath "$dlss_src/nvngx_dlss.dll")" "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll"
-      printf 'Linked user-supplied nvngx_dlss.dll from %s\n' "$dlss_src"
-    else
-      printf 'warning: --dlss-dir / LARP_DLSS_SOURCE_DIR (%s) does not contain nvngx_dlss.dll\n' "$dlss_src" >&2
-    fi
-  fi
 
-  if [[ ! -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
-    cat <<EOF
+  if [[ -n "$dlss_src" ]]; then
+    if [[ -d "$dlss_src" ]]; then
+      dlss_src="$dlss_src/nvngx_dlss.dll"
+    fi
+    if ! larp_is_pe64 "$dlss_src" || larp_is_wine_builtin "$dlss_src"; then
+      printf 'error: %s is not a valid native 64-bit nvngx_dlss.dll.\n' "$dlss_src" >&2
+      exit 1
+    fi
+    ln -sf "$(larp_abspath "$dlss_src")" "$DLSS_DEST"
+    printf 'Linked user-supplied nvngx_dlss.dll -> %s\n' "$dlss_src"
+  elif [[ "$FORCE_DLSS" -eq 0 ]] && larp_is_pe64 "$DLSS_DEST" && ! larp_is_wine_builtin "$DLSS_DEST"; then
+    printf 'NVIDIA nvngx_dlss.dll already present in %s.\n' "$LARP_LINUX_DLSS_DIR"
+  else
+    dlss_fetched=""
+    if [[ "$IS_INTERACTIVE" -eq 1 && "$ACCEPT_DLSS_LICENSE" != "1" ]]; then
+      printf '\nNVIDIA DLSS Super Resolution requires x64 nvngx_dlss.dll in %s.\n' "$LARP_LINUX_DLSS_DIR"
+      if ask_yn "Download x64 nvngx_dlss.dll from the official NVIDIA/DLSS ($DLSS_VERSION) repository?" y; then
+        printf '  License: https://github.com/NVIDIA/DLSS/blob/%s/LICENSE.txt\n' "$DLSS_VERSION"
+        if ask_yn 'Do you accept the NVIDIA RTX SDKs License Terms?' n; then
+          ACCEPT_DLSS_LICENSE=1
+        fi
+      fi
+      if [[ "$ACCEPT_DLSS_LICENSE" != "1" ]]; then
+        custom_dlss="$(ask_value 'Optional path to a local nvngx_dlss.dll or folder (blank to skip)' '')"
+        if [[ -n "$custom_dlss" ]]; then
+          [[ -d "$custom_dlss" ]] && custom_dlss="$custom_dlss/nvngx_dlss.dll"
+          if ! larp_is_pe64 "$custom_dlss" || larp_is_wine_builtin "$custom_dlss"; then
+            printf 'warning: %s is not a valid 64-bit PE nvngx_dlss.dll; skipping.\n' "$custom_dlss" >&2
+          else
+            ln -sf "$(larp_abspath "$custom_dlss")" "$DLSS_DEST"
+            printf 'Linked user-supplied nvngx_dlss.dll -> %s\n' "$custom_dlss"
+          fi
+        fi
+      fi
+    fi
+
+    if [[ ! -e "$DLSS_DEST" || "$FORCE_DLSS" -eq 1 ]]; then
+      dlss_fetched="$(fetch_github_dlss || true)"
+      if [[ -n "$dlss_fetched" ]]; then
+        if [[ ! -f "$dlss_fetched" ]] || ! larp_is_pe64 "$dlss_fetched" || larp_is_wine_builtin "$dlss_fetched"; then
+          printf 'error: %s is not a valid x64 nvngx_dlss.dll.\n' "$dlss_fetched" >&2
+          exit 1
+        fi
+        larp_install_if_changed "$dlss_fetched" "$DLSS_DEST" 1
+        printf 'Installed x64 nvngx_dlss.dll into %s.\n' "$DLSS_DEST"
+      elif [[ ! -e "$DLSS_DEST" ]]; then
+        cat <<EOF
 note: nvngx_dlss.dll was not found in $LARP_LINUX_DLSS_DIR.
-NVIDIA DLSS upscaling requires you to supply your own nvngx_dlss.dll (not included with drivers or larp).
-Copy or symlink nvngx_dlss.dll into $LARP_LINUX_DLSS_DIR, or re-run with --dlss-dir /path/to/dir.
+To download the x64 DLL from official NVIDIA/DLSS ($DLSS_VERSION), read:
+  https://github.com/NVIDIA/DLSS/blob/$DLSS_VERSION/LICENSE.txt
+Then re-run with:
+  DLSS_ACCEPT_LICENSE=1 linux/setup.sh
+Or copy/link your own nvngx_dlss.dll:
+  linux/setup.sh --dlss-dir /path/to/dir
 EOF
+      fi
+    fi
   fi
 fi
 
-printf 'Setup complete.\n'
+printf '\nSetup complete.\n'
+if [[ ! -f "$REPO_ROOT/target/x86_64-pc-windows-msvc/release/larp.exe" ]]; then
+  printf 'Next step 1: build larp.exe with: %s/build.sh --install-toolchain\n' "$SCRIPT_DIR"
+  printf 'Next step 2: launch the game with: %s/run.sh\n' "$SCRIPT_DIR"
+else
+  printf 'Next step: launch the game with: %s/run.sh\n' "$SCRIPT_DIR"
+fi
