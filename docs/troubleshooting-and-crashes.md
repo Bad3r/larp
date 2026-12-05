@@ -79,10 +79,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:** Check `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf`. Restore/recheck that file from a complete game package, and verify `Larp\game-dir.txt` points to the complete game directory.
 
 ### `+0x247af2d` — Crashes Immediately at Startup (`System Init, Frame 0`) After Changing Resolution
-- **Exact Cause:** Changing `resolution` in `Larp\data\7952987A\settings.ini` or the `F10` menu away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) — such as forcing `2560x1440` or `1920x1080` on Series X, or forcing an ultrawide size — causes the engine's UI render-target pool check to assert at `+0x247af2d`.
+- **Exact Cause:** On older builds (`v3` and earlier), changing `resolution` in `Larp\data\7952987A\settings.ini` or the `F10` menu away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) asserted inside the UI render-target pool check at `+0x247af2d`.
 - **Fix:**
-  1. Open `Larp\data\7952987A\settings.ini` and **delete the `resolution = ...` line** so the game boots cleanly again.
-  2. Keep Output Resolution at default (`3840x2160` on Series X, `1920x1080` on Series S) and use **`Upscaler Scale`** in the `F10` menu (`DLSS Quality` / `Balanced` / `Performance`) to adjust internal rendering resolution!
+  1. Update to **`v2026.12.05-enhanced-v4`+**, which supports `2560x1440`, `1920x1080`, `1664x936`, and `1280x720` via legacy 4K UI layout + 2 MiB-aligned UI pool sizing.
+  2. On older builds or unsupported custom sizes, open `Larp\data\7952987A\settings.ini`, **delete the `resolution = ...` line**, and use **`Upscaler Scale`** (`LARP_UPSCALER_SCALE`: `quality` / `balanced` / `performance` / `ultra performance`) to scale internal rendering resolution.
   3. For **21:9 / 32:9 Ultrawide**, install the [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) mod rather than editing `settings.ini` alone.
 
 ### `+0x2219650` — Crashes During Boot Screens on Series S
@@ -125,7 +125,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**
   - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by Larp's GPU layer.
 - **Linux / Proton (`vkd3d-proton`):**
-  - Larp targets Windows 10/11 x64 D3D12 + NGX directly. For Linux/Proton, **Darner** currently includes dedicated Wine/Proton `/dev/shm` memory and compiler workarounds.
+  - Supported directly via [`linux/setup.sh`](../linux/setup.sh) and [`linux/run.sh`](../linux/run.sh) ([full guide](linux.md)). Host ray tracing under Wine requires native x64 `d3dcompiler_47.dll` (`linux/setup.sh`), AMD RADV users should apply the patches in [`patches/`](../patches), and pass `--no-netns` (`LARP_NO_NETNS=1`) only if you need networking unisolated.
 
 ---
 
