@@ -41,6 +41,22 @@ larp_to_wine_path() {
   printf 'Z:%s\n' "${abs//\//\\}"
 }
 
+larp_cmd_quote() {
+  local s="$1"
+  local escaped trailing
+  if [[ "$s" == *\"* || "$s" == *$'\n'* || "$s" == *$'\r'* ]]; then
+    printf 'error: argument cannot contain double quotes or newlines for cmd.exe batch launch: %s\n' "$s" >&2
+    return 1
+  fi
+  escaped="${s//%/%%}"
+  # Double trailing backslashes so Windows CommandLineToArgvW does not treat \" as an escaped quote.
+  if [[ "$escaped" =~ (\\+)$ ]]; then
+    trailing="${BASH_REMATCH[1]}"
+    escaped+="$trailing"
+  fi
+  printf '"%s"\n' "$escaped"
+}
+
 larp_load_config() {
   local repo_root="$1"
   local cfg="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
