@@ -10,7 +10,7 @@ This repository contains **zero** game files, Windows system DLLs, MSVC/Windows 
 - **Proton**: installed locally through Steam (`Proton - Experimental` recommended).
 - **Windows cross-compilation SDK**: downloaded locally at build time by `cargo-xwin` into your user cache (never committed to the repo).
 - **Native `d3dcompiler_47.dll`**: extracted opt-in into your Proton prefix from the SHA-256-pinned `Microsoft.Windows.SDK.CPP` NuGet package (`D3DCOMPILER_ACCEPT_LICENSE=1 linux/setup.sh`) or copied from a user-supplied x64 DLL (`linux/setup.sh --d3dcompiler /path/to/d3dcompiler_47.dll`).
-- **Optional NVIDIA DLSS / AMD FSR DLLs**: `nvngx_dlssg.dll` / `nvngx_dlssd.dll` come from your installed NVIDIA driver's Wine directory, while `nvngx_dlss.dll` (or AMD FidelityFX DLLs) must be supplied from your own game or SDK copy.
+- **Optional NVIDIA DLSS / AMD FSR DLLs**: `nvngx_dlssg.dll` and `nvngx_dlssd.dll` come from your installed NVIDIA driver's Wine directory, while `nvngx_dlss.dll` can be downloaded opt-in from the SHA-256-pinned official `NVIDIA/DLSS` (`v310.9.16`) release (`DLSS_ACCEPT_LICENSE=1 linux/setup.sh`) or linked from your own copy (`--dlss-dir /path/to/dir`). AMD FidelityFX DLLs must be supplied by the user.
 
 Runtime caches, saves, logs, and the Proton prefix are always kept outside the repository because of `.larp-root` (`~/.local/share/larp` and `~/.cache/larp` by default, or `LARP_HOME` if configured).
 
@@ -55,21 +55,27 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
    Pass `--diag` for diagnostics builds or `--tracy` for Tracy builds.
 
-2. **Prepare runtime directories, Proton prefix, native `d3dcompiler_47.dll`, and NVIDIA DLSS links:**
+2. **Run the guided interactive setup (Proton prefix, config, `d3dcompiler_47.dll`, and NVIDIA DLSS):**
 
-   Read the [Windows SDK license](https://aka.ms/WinSDKLicenseURL), then run:
-
-   ```bash
-   D3DCOMPILER_ACCEPT_LICENSE=1 ./linux/setup.sh
-   ```
-
-   Or supply your own 64-bit `d3dcompiler_47.dll`:
+   Run `linux/setup.sh` in a terminal to walk through configuring `~/.config/larp/linux.env`, initializing the Proton prefix, reviewing and explicitly accepting or skipping native `d3dcompiler_47.dll` (Windows SDK NuGet) and `nvngx_dlss.dll` (official `NVIDIA/DLSS` `v310.9.16`), or providing local DLL paths:
 
    ```bash
-   ./linux/setup.sh --d3dcompiler /path/to/x64/d3dcompiler_47.dll
+   ./linux/setup.sh
    ```
 
-   If using NVIDIA DLSS upscaling, pass `--dlss-dir /path/to/folder/with/nvngx_dlss.dll` (or copy `nvngx_dlss.dll` into `~/.local/share/larp/dlss/`). Run `./linux/setup.sh --check` at any time for a read-only status summary.
+   For unattended or scripted setup, pass `--non-interactive` with explicit license opt-ins or local paths:
+
+   ```bash
+   D3DCOMPILER_ACCEPT_LICENSE=1 DLSS_ACCEPT_LICENSE=1 ./linux/setup.sh --non-interactive
+   # Or use flags / local DLLs:
+   ./linux/setup.sh --non-interactive --d3dcompiler /path/to/d3dcompiler_47.dll --dlss-dir /path/to/dir
+   ```
+
+   License links verified by `setup.sh`:
+   - Microsoft Windows SDK: <https://aka.ms/WinSDKLicenseURL>
+   - NVIDIA RTX SDKs (`v310.9.16`): <https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt>
+
+   Other useful setup flags: `--skip-d3dcompiler`, `--force-d3dcompiler`, `--skip-dlss`, `--force-dlss`, and `--check` (read-only status check).
 
 3. **Launch the title:**
 
@@ -115,6 +121,7 @@ Once configured, you can start the game simply with:
 - Enables `VKD3D_CONFIG=pipeline_library_app_cache`, `PROTON_FORCE_NVAPI=1`, `VKD3D_FILTER_DEVICE_NAME=NVIDIA`, `DXVK_FILTER_DEVICE_NAME=NVIDIA`, and persistent NVIDIA GL/Vulkan shader caches outside the repo.
 - Enables `LARP_UPSCALER=dlss`, `LARP_UPSCALER_SCALE=balanced`, and `LARP_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `LARP_FRAME_GENERATION=2x` (`LARP_FRAME_GENERATOR=dlss`) when `nvngx_dlssg.dll` is linked.
 - `VKD3D_CONFIG=pipeline_library_app_cache` keeps compiled pipelines in `larp`'s own disk cache instead of duplicating them in `vkd3d-proton.cache`.
+- Windows `nvidiaProfileInspector` and `larp nv-profile` (which raise the Windows D3D12 DRS shader heap cap `0x001ABC0F` from 512 MiB to 1024/2048 MiB) do not apply under Linux/Proton, because rendering goes through Vulkan + `vkd3d-proton` rather than Windows D3D12 DRS. Shader caching is handled instead by `VKD3D_CONFIG=pipeline_library_app_cache`, `__GL_SHADER_DISK_CACHE=1`, and `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1`, and DLSS presets use `LARP_DLSS_PRESET`.
 
 ### AMD (Mesa RADV)
 
@@ -129,7 +136,7 @@ Once configured, you can start the game simply with:
 
 ## Linux Ported Runtime Switches
 
-All `LARP_*` variables below are allowlisted in `linux/run.sh` (short aliases from `larp-linux` such as `SONY_PAD` or `DSP_PASS` are also mapped automatically):
+All `LARP_*` variables below are allowlisted in `linux/run.sh` (short aliases from `larp-linux` such as `SONY_PAD` are also mapped automatically; `chad.dll` phone-call FFT convolution is enabled natively with no extra flags):
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -142,11 +149,6 @@ All `LARP_*` variables below are allowlisted in `linux/run.sh` (short aliases fr
 | `LARP_PAD_EFFECTS_LOG` | `0` | Set `1` to log decoded pad effect events. |
 | `LARP_DUALSENSE_ICONS_PATH` | `$LARP_LINUX_DATA/data/dualsense-icons` | Directory containing user-supplied `platform.ttpf` and/or `platform_ps5.input_icons.gfx`. When a converted `.gfx` override is active, `LARP_PROMPTS=auto` skips runtime Scaleform redrawing to avoid double-patching. |
 | `LARP_PHONE_PHOTO_BACK` | `1` | Set `0` to disable `960x536` linear RGBA8 phone-camera GPU->CPU readback. |
-| `LARP_DSP_PASS` | `4` | Phone-call `chad.dll` HLE DSP pass mode (`4` = short-IR phone convolutions, `0` = disabled). |
-| `LARP_DSP_PASS_GAIN` | `5.0` | Linear gain multiplier for phone-call convolutions. |
-| `LARP_DSP_PASS_MAX_IR` | `65536` | Max impulse-response length in floats treated as a phone-call filter. |
-| `LARP_DSP_PHONE` | `300,3400` | 4th-order Butterworth band-pass cutoff (`low,high` Hz), or `0` for dry voice. |
-| `LARP_DSP_LOG` | `0` | Set `1` to log DSP stream activations and phone block peaks. |
 
 ---
 
