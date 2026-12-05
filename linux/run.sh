@@ -323,6 +323,10 @@ if [[ -n "${LARP_CONTROLS_INI:-}" && "$LARP_CONTROLS_INI" != [A-Za-z]:* ]]; then
 fi
 
 dlss_symlinks=()
+# Which vkd3d-proton goes into the prefix; the log records it. Only the patched build
+# (patches/vkd3d-proton-wave32.patch) reads VKD3D_FORCE_WAVE32.
+VKD3D_PROTON_USED="Proton's own"
+VKD3D_PROTON_WARNING=""
 case "$GPU_VENDOR" in
   nvidia)
     export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
@@ -366,9 +370,13 @@ case "$GPU_VENDOR" in
       done
       ensure_dll_override d3d12 n,b
       ensure_dll_override d3d12core n,b
+      VKD3D_PROTON_USED="patched ($LOCAL_VKD3D_CUSTOM_DIR)"
     elif [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" || -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
       printf 'error: incomplete %s (need both 64-bit d3d12.dll and d3d12core.dll).\n' "$LOCAL_VKD3D_CUSTOM_DIR" >&2
       exit 1
+    else
+      VKD3D_PROTON_WARNING="warning: no patched vkd3d-proton in $LOCAL_VKD3D_CUSTOM_DIR. On an AMD GPU, Proton's own build leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Build vkd3d-proton with the patches in patches/ and put its d3d12.dll and d3d12core.dll there (see docs/linux.md)."
+      printf '%s\n' "$VKD3D_PROTON_WARNING" >&2
     fi
 
     if [[ "$PRINT_ENV" -eq 0 && -d "$SYS32" ]]; then
@@ -673,6 +681,12 @@ fi
 {
   printf '[launcher] proton=%s\n' "$PROTONPATH"
   printf '[launcher] gpu=%s netns=%s sdl_disable_udev=%s\n' "$GPU_VENDOR" "$NETNS_MODE" "${SDL_JOYSTICK_DISABLE_UDEV:-unset}"
+  WAVE32_SHOWN="${VKD3D_FORCE_WAVE32:-unset}"
+  if [[ -n "${VKD3D_FORCE_WAVE32:-}" && "$VKD3D_PROTON_USED" != patched* ]]; then
+    WAVE32_SHOWN="$VKD3D_FORCE_WAVE32 (no effect: vkd3d-proton is not the patched build)"
+  fi
+  printf '[launcher] vkd3d-proton=%s vkd3d_force_wave32=%s\n' "$VKD3D_PROTON_USED" "$WAVE32_SHOWN"
+  if [[ -n "$VKD3D_PROTON_WARNING" ]]; then printf '[launcher] %s\n' "$VKD3D_PROTON_WARNING"; fi
   printf '[launcher] vkd3d_config=%s winedlloverrides=%s glibc_tunables=%s disable_lsfgvk=%s\n' \
     "${VKD3D_CONFIG:-unset}" "${WINEDLLOVERRIDES:-unset}" "$GLIBC_TUNABLES" "$DISABLE_LSFGVK"
   printf '[launcher] larp_exe=%s build=%s\n' "$LARP_EXE" "$EXE_BUILD"
@@ -740,7 +754,7 @@ if [[ "$FINAL_RC" -ne 0 ]]; then
   {
     printf '\n================================================================\n'
     printf 'ERROR: larp failed (umu_rc=%s, larp_rc=%s) after %ss\n' "$UMU_RC" "${LARP_RC:-unknown}" "$ELAPSED"
-    printf 'Proton: %s | GPU: %s | NetNS: %s\n' "$(basename "$PROTONPATH")" "$GPU_VENDOR" "$NETNS_MODE"
+    printf 'Proton: %s | GPU: %s | NetNS: %s | vkd3d-proton: %s\n' "$(basename "$PROTONPATH")" "$GPU_VENDOR" "$NETNS_MODE" "$VKD3D_PROTON_USED"
     printf -- '----------------------------------------------------------------\n'
     if [[ -z "$RUN_LOG" ]]; then
       printf '(no output captured from larp.exe)\n'
