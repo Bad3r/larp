@@ -159,7 +159,9 @@ pub fn run(
                 }
             }
         }
-        larp_hle::modules::gameinput::install_dualsense_triggers();
+        if !larp_loader::sony_pad::enabled() {
+            larp_hle::modules::gameinput::install_dualsense_triggers();
+        }
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
@@ -215,6 +217,15 @@ pub fn run(
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // Native Sony PlayStation (DualSense & DualShock 4) effects and haptics hooks.
+    let _sony_pad_guard = SonyPadGuard;
+    let sony_hooks_known = larp_game::hooks::hooks(&hash).is_some();
+    // SAFETY: image is mapped and no title code has run yet.
+    unsafe {
+        let image_size = image.info().size_of_image as usize;
+        larp_loader::pad_effects::install(sony_hooks_known, image.base(), image_size);
+        larp_loader::haptics::install(sony_hooks_known, image.base(), image_size);
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -233,6 +244,16 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Resets any active Sony controller's light bar, adaptive triggers, and rumble
+/// whenever the title run ends (normal exit, error, or unwind).
+struct SonyPadGuard;
+
+impl Drop for SonyPadGuard {
+    fn drop(&mut self) {
+        larp_loader::sony_pad::shutdown();
+    }
 }
 
 /// The title's calls into the console's ray-tracing structure builder
