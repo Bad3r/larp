@@ -1,5 +1,8 @@
 # Setup, Quick Start & Save Migration Guide
 
+> [!TIP]
+> **Running on Linux / SteamOS / NixOS?** See the dedicated **[Linux / Proton Guide](linux.md)** (`linux/build.sh`, interactive `linux/setup.sh`, and `linux/run.sh`) instead of the Windows `.cmd` steps below.
+
 > **Important:** This repository contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
 ---

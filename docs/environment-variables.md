@@ -32,6 +32,16 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DS_TRIGGERS` | `0`, `1` | `0` (`1` in `launch.ps1`) | Enables DualSense adaptive triggers over USB & Bluetooth. |
 | `LARP_DS_TRIGGER_RUMBLE` | `0`, `1` | `0` | Mirrors controller rumble onto DualSense triggers. |
 | `LARP_DS_LIGHTBAR` | `RRGGBB` hex or `off` | blue | Custom DualSense LED lightbar color (e.g. `FF0080`) or `off`. |
+| `LARP_SONY_PAD` | `0`, `1` | `1` on Wine | Direct-HID DualSense/DS4 stack via `Z:\dev\hidrawN` (avoids SDL/XInput conflicts). |
+| `LARP_DUALSENSE_RUMBLE` | `0`, `1` | `1` | Set `0` to disable HID motor rumble while keeping 4-channel USB audio haptics. |
+| `LARP_HAPTICS_GAIN_DB` | float (dB) | `8.0` | DualSense 4-channel 48 kHz USB audio haptics gain in dB. |
+| `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs DualSense USB audio haptics initialization and routing events. |
+| `LARP_SPEAKER` | `0`, `1` | `1` | Routes controller-speaker audio (phone, GPS, radio) to the DualSense USB speaker. |
+| `LARP_SPEAKER_GAIN_DB` | float (dB) | `10` | DualSense speaker gain in dB (also live in `F10` -> `Controller speaker volume`). |
+| `LARP_SPEAKER_SCANNER` | `0`, `1` | `0` | Set `1` to mirror police scanner audio onto the DualSense speaker. |
+| `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs decoded trigger/lightbar effect events from the title. |
+| `LARP_DUALSENSE_ICONS_PATH` | `<dir>` | `$LARP_LINUX_DATA/data/dualsense-icons` | Directory containing user-supplied `platform.ttpf` and/or `platform_ps5.input_icons.gfx`. |
+| `LARP_CONTROLS_INI` | `<path>` | `<larp>\controls.ini` | Explicit path to a custom `controls.ini` keybind file. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
@@ -39,10 +49,17 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_RESOLUTION` | `<WxH>` | title default | Selects the output at startup. On retail build 1.0.2.1, `3440x1440` enables native ultrawide output. `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` take precedence, in that order. |
 | `LARP_DISPLAY_MODE` | `windowed`, `borderless`, `fullscreen` | `windowed` | Automatically enters Borderless or Exclusive Fullscreen at startup. |
 | `LARP_DISPLAY_REFRESH` | `<Hz>` (`24..500`) | desktop | Target refresh rate when `LARP_DISPLAY_MODE=fullscreen`. |
+| `LARP_RESOLUTION` | `<WxH>` (e.g. `2560x1440`) | preset default | Overrides output size (`v4+` supports `1440p`, `1080p`, `936p`, `720p` cleanly). |
 | `LARP_DARK_TITLE` | `auto`, `1`, `0` | `auto` | Applies Windows 10/11 dark title bar (`auto` follows system theme). |
 | `LARP_SKIP_INTRO` | `0`, `1` | `0` | Skips the intro movie at start (the 3840x2160, 450-frame first movie), straight to the menu. No later movie is skipped. |
 | `LARP_SKIP_BINK` | `0`, `1`, `all` | `0` | Skips Bink movies: `1` those that play once (logos, intros), `all` the looping ones too (menu backgrounds, which then stay dark). Movies looked up by `GetProcAddress` are not wrapped. |
 | `LARP_EXPOSURE` | `-2.0` .. `+2.0` | `0.0` | Live brightness offset in EV (also adjustable live in the `F10` menu). |
+| `LARP_UPSCALER` | `off`, `dlss`, `fsr` | `dlss` / `fsr` | Selects active upscaler (`0` off, `dlss`, or `fsr`). |
+| `LARP_UPSCALER_SCALE` | `quality`, `balanced`, `performance`, `ultra performance`, or `0.33..1.0` | `performance` | Sets internal render scale factor (both named presets and numeric ratios work). |
+| `LARP_SHARPENING` | `off` or `0.0..1.0` | `off` | Sets upscaler sharpening pass intensity. |
+| `LARP_REFLEX` | `off`, `on`, `boost` | `on` | Configures NVIDIA Reflex low-latency mode. |
+| `LARP_FRAME_GENERATION` | `off`, `2x`, `3x`, `4x` | `off` | Enables DLSS/FSR Frame Generation multiplier. |
+| `LARP_FRAME_GENERATOR` | `dlss`, `fsr` | `dlss` / `fsr` | Chooses frame generation backend when both DLL sets are present. |
 | `LARP_HDR` | `0`, `1` | `0` | Enables native HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) when Windows HDR is on. |
 | `LARP_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode. |
 | `LARP_HDR_PAPER_WHITE` | `80..500` | `150` | SDR HUD / UI brightness in nits when `LARP_HDR=1`. |
@@ -78,7 +95,9 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |
-| `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |
+| `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` (`128` in `run.sh`) | DirectStorage staging buffer size in MiB for fast NVMe drives. |
+| `LARP_DSTORAGE_CACHE_GB` | integer GiB | `64` in `run.sh` | Maximum DirectStorage decoded-asset disk cache size in GiB. |
+| `LARP_PHONE_PHOTO_BACK` | `0`, `1` | `1` | Enables `960x536` linear `R8G8B8A8_UNORM` readback so saved phone-camera photos are not black. |
 | `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | `1` prints every thread's stack when the title's 30 s watchdog kills the run (write to address 0, `+0x23cf683`), to name what the frame loop was stuck in. |
 | `LARP_TITLE_WATCHDOG` | `0` | unset (left alone) | `0` tells the title's 30 s watchdog to quit (1.0.2.1 only), so a long stall is not ended as a crash at `+0x23cf683`. A real hang then stays a hang. |
 | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
@@ -91,3 +110,24 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_OPT_VIEW_MIRROR` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `null_for` D3D12 calls via per-slot `null_kind`, shadows `strides` to avoid no-op WC GPU memory flushes, and uses a lock-free `is_buffer` bitset in `HostHeap::note_buffer` (on top of 64-stripe `HostHeap::made`). |
 | `LARP_OPT_LIST_REUSE` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `HostList::clear()` in `HostList::reset()` on already-released lists, guards empty `own_back()`, and batches `SPARE_STATES`/`IDLE` locks in `list::recycle()`. |
 | `LARP_OPT_RELEASE_HELD` | `0`/`off` to disable (takes effect on restart) | on | Skips contending on `RELEASING` during speculative `queue::release_held` calls (`try_lock` + `RECHECK` handoff), and drops completed release-only COM uploads/shadows on a bounded low-priority `larp-reaper` thread. |
+
+---
+
+## 3. Linux / Proton Launcher Variables (`linux/setup.sh` & `linux/run.sh`)
+
+Used by the Linux wrapper scripts (and stripped/translated cleanly before launching `larp.exe`; full guide in **[docs/linux.md](linux.md)**):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LARP_HOME` | `~/.local/share/larp` | Base directory outside the git repo for `pfx/`, `cache/`, `data/`, `dlss/`, `logs/`, and `play.log`. |
+| `LARP_GAME_EXE` | unset | Path to `game_scarlett_master.exe` or its folder (persisted in `~/.config/larp/linux.env`). |
+| `LARP_LINUX_CONFIG` | `~/.config/larp/linux.env` | Overrides path to the persistent Linux config file. |
+| `LARP_LINUX_GPU` | `auto` | Overrides GPU vendor detection (`auto`, `nvidia`, `amd`). |
+| `PROTONPATH` | auto-detected | Overrides the Steam Proton directory passed to `umu-run`. |
+| `D3DCOMPILER_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in NuGet extraction of native x64 `d3dcompiler_47.dll` in `linux/setup.sh`. |
+| `DLSS_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in download of x64 `nvngx_dlss.dll` (`NVIDIA/DLSS` `v310.9.16`) in `linux/setup.sh`. |
+| `LARP_NO_NETNS` | `0` | Set `1` (or `--no-netns`) to disable `unshare --user --map-current-user --net` network isolation. |
+| `SDL_JOYSTICK_DISABLE_UDEV` | `1` (in netns) | Watches `/dev/input` so hotplugged controllers reach Wine inside an isolated netns. |
+| `VKD3D_FORCE_WAVE32` | `1` (on AMD) | Caps `WaveLaneCountMax` to 32 on Mesa RADV when using patched `vkd3d-proton`. |
+| `GLIBC_TUNABLES` | `glibc.pthread.rseq=0` | Disables `rseq` under Wine for thread stability. |
+| `DISABLE_LSFGVK` | `1` | Disables Lossless Scaling Vulkan layer interference unless explicitly overridden. |
