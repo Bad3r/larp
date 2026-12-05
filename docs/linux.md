@@ -140,7 +140,7 @@ Once configured, you can start the game simply with:
 - **Isolated network namespace**: `linux/run.sh` runs `umu-run` inside `unshare --user --map-current-user --net` by default, preventing outbound crash uploads (such as Backtrace) without breaking X11 or host audio. Pass `--no-netns` or set `LARP_NO_NETNS=1` to run in the host network namespace.
 - **Controller hotplug in netns**: when network isolation is active, `linux/run.sh` sets `SDL_JOYSTICK_DISABLE_UDEV=1` (unless overridden to `0`) so SDL watches `/dev/input` instead of udev netlink sockets. If Wine detects an isolated namespace without `SDL_JOYSTICK_DISABLE_UDEV`, a startup diagnostic logs a warning.
 - **Runtime stability env defaults**: `GLIBC_TUNABLES="glibc.pthread.rseq=0"` and `DISABLE_LSFGVK=1` are exported by default unless already set.
-- **DLL override defaults (`WINEDLLOVERRIDES`)**: `dxgi=n,b` and `d3dcompiler_47=n,b` are prepended by default (unless `dxgi` or `d3dcompiler_47` is already specified) so DXVK's `dxgi.dll` and native Microsoft `d3dcompiler_47.dll` load instead of Wine builtins.
+- **DLL override defaults (`WINEDLLOVERRIDES`)**: `linux/run.sh` sets `dxgi=n,b` and `d3dcompiler_47=n,b` so DXVK's `dxgi.dll` and native Microsoft `d3dcompiler_47.dll` load instead of Wine builtins. It drops inherited entries for `d3d12`, `d3d12core`, `dxgi`, `d3d11` and `d3dcompiler_47`, from the environment or `linux.env`, and keeps the rest. Steam exports its own `WINEDLLOVERRIDES` (for example `dxgi=n`) into a non-Steam shortcut. Proton reads an inherited `dxgi=b` as a request for Wine's builtin `dxgi.dll` and drops its own override, which ends in the `libvkd3d-1.dll` crash described under Troubleshooting.
 
 ---
 
