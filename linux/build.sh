@@ -81,7 +81,7 @@ if [[ "${#missing_tools[@]}" -gt 0 ]]; then
   printf 'error: missing required build tool(s): %s\n\n' "${missing_tools[*]}" >&2
   cat >&2 <<EOF
 Install them or enter the Nix development shell:
-  NixOS / Nix:   nix develop "path:$REPO_ROOT"
+  NixOS / Nix:   nix develop "path:$REPO_ROOT"   # or set LARP_NIX_AUTO=1
   Arch Linux:    pacman -S clang lld llvm cargo-xwin directx-shader-compiler
   Fedora:        dnf install clang lld llvm cargo-xwin directx-shader-compiler
   Debian/Ubuntu: apt install clang lld llvm   # plus cargo install cargo-xwin and DXC release binary
