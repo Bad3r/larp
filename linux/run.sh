@@ -253,15 +253,39 @@ export PROTONPATH="$PROTON_DIR"
 export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0}"
 export DISABLE_LSFGVK="${DISABLE_LSFGVK:-1}"
 
-ensure_dll_override() {
-  local dll="$1" mode="$2"
-  if [[ ";${WINEDLLOVERRIDES:-};" != *";${dll}="* ]]; then
-    export WINEDLLOVERRIDES="${dll}=${mode}${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
-  fi
+# Steam exports its own WINEDLLOVERRIDES (e.g. dxgi=n) into a non-Steam shortcut. Proton
+# appends its own entries, and Wine takes the last entry for a DLL, but Proton reads an
+# inherited dxgi=b as a request for Wine's builtin dxgi.dll and drops its own. Inherited
+# entries for these DLLs are dropped, so Proton's defaults and the two below apply; the
+# rest are kept.
+larp_dll_overrides() {
+  local own='dxgi=n,b;d3dcompiler_47=n,b'
+  local kept="" entry suffix name joined entries=() names=() rest=()
+  # Arrays, not unquoted expansions: Wine takes entries such as '*dxgi=n', which the shell
+  # would otherwise match against file names.
+  IFS=';' read -r -a entries <<< "${1:-}"
+  for entry in ${entries[@]+"${entries[@]}"}; do
+    suffix=""
+    [[ "$entry" == *=* ]] && suffix="=${entry#*=}"
+    # One entry can name several DLLs: d3d11,dxgi=n.
+    IFS=',' read -r -a names <<< "${entry%%=*}"
+    rest=()
+    for name in ${names[@]+"${names[@]}"}; do
+      case "$name" in
+        d3d12|d3d12core|dxgi|d3d11|d3dcompiler_47|'') ;;
+        *) rest+=("$name") ;;
+      esac
+    done
+    if [[ ${#rest[@]} -gt 0 ]]; then
+      joined="$(IFS=','; printf '%s' "${rest[*]}")"
+      kept="${kept:+$kept;}$joined$suffix"
+    fi
+  done
+  printf '%s\n' "${kept:+$kept;}$own"
 }
 
-ensure_dll_override d3dcompiler_47 n,b
-ensure_dll_override dxgi n,b
+WINEDLLOVERRIDES="$(larp_dll_overrides "${WINEDLLOVERRIDES:-}")"
+export WINEDLLOVERRIDES
 
 # Map short aliases (matching larp-linux) when LARP_* counterparts are unset.
 map_short_alias() {
@@ -377,8 +401,8 @@ case "$GPU_VENDOR" in
           larp_install_if_changed "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll" "$SYS32/$vkd_dll" 1
         fi
       done
-      ensure_dll_override d3d12 n,b
-      ensure_dll_override d3d12core n,b
+      # larp_dll_overrides dropped any inherited d3d12 and d3d12core entries.
+      export WINEDLLOVERRIDES="d3d12=n,b;d3d12core=n,b;$WINEDLLOVERRIDES"
       VKD3D_PROTON_USED="patched ($LOCAL_VKD3D_CUSTOM_DIR), installed before Proton's prefix setup"
       VKD3D_PATCHED_DIR="$LOCAL_VKD3D_CUSTOM_DIR"
     elif [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" || -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
