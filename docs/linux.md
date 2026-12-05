@@ -189,6 +189,7 @@ All `LARP_*` variables below are allowlisted in `linux/run.sh` (short aliases fr
 | `LARP_SPEAKER_GAIN_DB` | `10` | DualSense internal-speaker gain in dB (also adjustable live in `F10` -> `Controller speaker volume`). |
 | `LARP_SPEAKER_SCANNER` | `0` | Set `1` to mirror police scanner audio to the DualSense speaker. |
 | `LARP_PAD_EFFECTS_LOG` | `0` | Set `1` to log decoded pad effect events and each change of a trigger's effect. |
+| `LARP_DUALSENSE_ICONS` | `auto` | PlayStation button prompts and controller picture: `auto` uses them only when a DualSense or DualShock 4 is connected when the title first loads them, `1` always, `0` never. A pad plugged in later takes effect at the next start. |
 | `LARP_DUALSENSE_ICONS_PATH` | `$LARP_LINUX_DATA/data/dualsense-icons` | Directory containing user-supplied `platform.ttpf` and/or `platform_ps5.input_icons.gfx`. When a converted `.gfx` override is active, `LARP_PROMPTS=auto` skips runtime Scaleform redrawing to avoid double-patching. |
 | `LARP_PHONE_PHOTO_BACK` | `1` | Set `0` to disable `960x536` linear RGBA8 phone-camera GPU->CPU readback. |
 
