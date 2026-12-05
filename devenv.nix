@@ -35,7 +35,10 @@ in
     larp-check = {
       description = "Lint Linux scripts and print local setup status";
       exec = ''
-        bash -n "$DEVENV_ROOT"/linux/*.sh
+        # bash -n reads only its first file; the rest become arguments.
+        for script in "$DEVENV_ROOT"/linux/*.sh; do
+          bash -n "$script" || exit 1
+        done
         shellcheck -s bash "$DEVENV_ROOT"/linux/*.sh
         "$DEVENV_ROOT/linux/setup.sh" --check
       '';
