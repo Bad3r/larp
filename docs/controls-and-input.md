@@ -90,6 +90,7 @@ When running under Wine/Proton via [linux/run.sh](../linux/run.sh), `larp.exe` r
 - **`LARP_RUMBLE_GAIN=1`**: scale the motor strength, `0.5` to `8`.
 - **PS5 parity**: while a DualSense is the active pad, R2 gets the PS5 build's notch at 70% of the pull in vehicles, and a single rumble strength is split between the motors with the PS5 build's curve. Other pads keep the Xbox behaviour.
 - **`LARP_SPEAKER=0|1` / `LARP_SPEAKER_GAIN_DB=10` / `LARP_SPEAKER_SCANNER=0|1`**: route controller-speaker audio (phone, GPS, cop radio) to the DualSense USB speaker and adjust gain live in `F10`. The DualSense must be on USB when the game starts; otherwise that audio stays on the main output.
+- **`LARP_DUALSENSE_ICONS=auto|1|0`**: use the PlayStation icons only when a DualSense or DualShock 4 is connected at start (`auto`, the default), always (`1`), or never (`0`).
 - **`LARP_DUALSENSE_ICONS_PATH=<dir>`**: point to a folder containing `platform.ttpf` and/or `platform_ps5.input_icons.gfx` for full controller artwork/icon replacement.
 - **`SDL_JOYSTICK_DISABLE_UDEV=1`**: automatically exported by `linux/run.sh` inside `unshare` netns so controllers woken or plugged in mid-game stay visible. See [docs/linux.md](linux.md) for setup details.
 
