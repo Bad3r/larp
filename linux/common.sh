@@ -59,6 +59,7 @@ larp_load_config() {
     compgen -e LARP_ || true
     printf '%s\n' \
       WINEPREFIX PROTONPATH GAMEID \
+      PRESSURE_VESSEL_FILESYSTEMS_RW \
       D3DCOMPILER_47 D3DCOMPILER_ACCEPT_LICENSE D3DCOMPILER_VERSION D3DCOMPILER_SHA256 D3DCOMPILER_URL \
       DLSS_ACCEPT_LICENSE DLSS_VERSION DLSS_SHA256 DLSS_URL \
       SDL_JOYSTICK_DISABLE_UDEV VKD3D_CONFIG VKD3D_FORCE_WAVE32 GLIBC_TUNABLES DISABLE_LSFGVK WINEDLLOVERRIDES \
@@ -265,11 +266,21 @@ larp_find_nvidia_wine_dir() {
 
 larp_collect_pv_paths() {
   local -a raw_paths=()
-  local item existing target parent
+  local -A seen=()
+  local -a filtered=()
+  local item existing target parent p
+  local share_home=1 home_abs
 
+  # Preserve caller-provided PRESSURE_VESSEL_FILESYSTEMS_RW entries without filtering.
   if [[ -n "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" ]]; then
     IFS=':' read -r -a existing <<< "$PRESSURE_VESSEL_FILESYSTEMS_RW"
-    raw_paths+=("${existing[@]}")
+    for p in "${existing[@]}"; do
+      [[ -n "$p" && "$p" != *:* ]] || continue
+      if [[ -z "${seen[$p]:-}" ]]; then
+        seen["$p"]=1
+        filtered+=("$p")
+      fi
+    done
   fi
 
   for item in "$@"; do
@@ -291,13 +302,22 @@ larp_collect_pv_paths() {
     fi
   done
 
-  local -A seen=()
-  local -a filtered=()
-  local p
+  # pressure-vessel (steamrt4) already shares $HOME (under default --share-home) and /tmp,
+  # so PRESSURE_VESSEL_FILESYSTEMS_RW is intentionally empty for the default layout.
+  if [[ "${PRESSURE_VESSEL_SHARE_HOME:-1}" == "0" || -n "${PRESSURE_VESSEL_HOME:-}" ]]; then
+    share_home=0
+  fi
+  home_abs="$(larp_abspath "$HOME")"
+
   for p in "${raw_paths[@]}"; do
     [[ -n "$p" && "$p" != *:* ]] || continue
+    if [[ "$share_home" -eq 1 && ( "$p" == "$home_abs" || "$p" == "$home_abs/"* ) ]]; then
+      continue
+    fi
     case "$p" in
-      /|/home|/home/*|/tmp|/tmp/*|/usr|/usr/*|/var|/var/*|/etc|/etc/*|/run|/run/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/nix|/nix/*)
+      /run/media|/run/media/*)
+        ;;
+      /|/tmp|/tmp/*|/usr|/usr/*|/var|/var/*|/etc|/etc/*|/run|/run/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/nix|/nix/*)
         continue
         ;;
     esac
