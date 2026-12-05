@@ -35,7 +35,10 @@
 //! DualSense-only (automatically pauses when a DualShock 4 is the active
 //! controller). Environment switches (`LARP_*`, falling back to `VICTORY_*`):
 //! - `LARP_HAPTICS_GAIN_DB`: haptics gain in dB (default `8.0`).
-//! - `LARP_SPEAKER=0`: leave the speaker sounds on the TV (default on).
+//! - `LARP_SPEAKER=0`: leave the speaker sounds on the TV (default on). The
+//!   speaker path is only installed when a DualSense is on USB at launch;
+//!   without one the sounds stay on the TV. A pad removed mid-session leaves
+//!   them silent until it returns.
 //! - `LARP_SPEAKER_GAIN_DB`: speaker gain in dB on top of the title's mix
 //!   (default `10.0`).
 //! - `LARP_SPEAKER_SCANNER=1`: also play the cop scanner on the speaker.
@@ -497,8 +500,16 @@ pub unsafe fn install(hash_known: bool, base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
 
-        // The speaker path rides on the output-step hook just placed.
-        let speaker = sony_pad::env_var("SPEAKER").is_none_or(|v| v.trim() != "0") && install_speaker(base, size);
+        // The speaker path rides on the output-step hook just placed. Once
+        // installed, route-6 voices reach only `Pad`, which only the
+        // DualSense's USB endpoint drains: without that pad at launch, the
+        // sounds stay on the TV.
+        let speaker_wanted = sony_pad::env_var("SPEAKER").is_none_or(|v| v.trim() != "0");
+        let pad_on_usb = speaker_wanted && sony_pad::dualsense_on_usb();
+        if speaker_wanted && !pad_on_usb {
+            tracing::info!("haptics: no DualSense on USB at launch; the controller-speaker sounds stay on the TV");
+        }
+        let speaker = pad_on_usb && install_speaker(base, size);
         if speaker {
             SCANNER_ON.store(
                 sony_pad::env_var("SPEAKER_SCANNER").is_some_and(|v| v.trim() == "1"),
@@ -537,10 +548,12 @@ pub fn ask_speaker_gain(db: Option<f32>) {
 /// A line for the settings menu when the speaker is not played on; empty
 /// while it is.
 pub fn speaker_status() -> String {
-    if SPEAKER_ON.load(Ordering::Relaxed) {
-        String::new()
+    if !SPEAKER_ON.load(Ordering::Relaxed) {
+        "the controller's speaker is not played on: it needs a DualSense on USB when the title starts, and LARP_SPEAKER=0 turns it off".to_owned()
+    } else if !sony_pad::haptics_active() {
+        "the controller's speaker sounds are silent: the DualSense's USB audio is not playing (unplugged, on Bluetooth, or a DualShock 4 in use)".to_owned()
     } else {
-        "the controller's speaker is not played on: it needs a DualSense on USB, and LARP_SPEAKER=0 turns it off".to_owned()
+        String::new()
     }
 }
 
