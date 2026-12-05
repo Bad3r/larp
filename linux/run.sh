@@ -708,9 +708,11 @@ if [[ "$FINAL_RC" -ne 0 ]]; then
     elif grep -qE 'libvkd3d-1\.dll' <<< "$RUN_LOG"; then
       printf -- '----------------------------------------------------------------\n'
       printf 'Hint: Crash inside libvkd3d-1.dll. Ensure DXVK dxgi is active (WINEDLLOVERRIDES="dxgi=n,b;d3dcompiler_47=n,b").\n'
-    elif [[ "$NETNS_MODE" == "isolated" && "$ELAPSED" -lt 10 ]]; then
+    elif [[ "$NETNS_MODE" == "isolated" && "$ELAPSED" -lt 10 ]] && ! grep -qE '^build[[:space:]]' <<< "$RUN_LOG"; then
+      # larp.exe prints its "build" line first. Without one, Wine did not get it running,
+      # which the namespace can cause; a crash after that line is not the namespace's.
       printf -- '----------------------------------------------------------------\n'
-      printf 'Hint: Failed quickly inside isolated network namespace; run linux/setup.sh or retry with --no-netns (or LARP_NO_NETNS=1).\n'
+      printf 'Hint: larp.exe did not start. If Wine fails inside the network namespace here, run linux/setup.sh, or retry once with --no-netns (or LARP_NO_NETNS=1) to check. That turns network isolation off, so do not keep it set.\n'
     fi
     printf 'Full log: %s\n' "$ACTUAL_LOG"
     printf '================================================================\n'
