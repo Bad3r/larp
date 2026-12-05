@@ -216,6 +216,18 @@ pub fn active_kind() -> Option<PadKind> {
     }
 }
 
+/// Whether a DualSense is on USB right now, from the hidraw nodes Wine
+/// exposes. The controller-speaker path needs one: only its USB audio
+/// endpoint drains the `Pad` group.
+pub(crate) fn dualsense_on_usb() -> bool {
+    find_sony_pads().iter().any(|dev| dev.kind == PadKind::DualSense && !dev.bluetooth)
+}
+
+/// Whether the DualSense's 4-channel USB audio stream is playing.
+pub(crate) fn haptics_active() -> bool {
+    HAPTICS_ACTIVE.load(Ordering::Relaxed)
+}
+
 pub fn set_haptics_active(active: bool) {
     HAPTICS_ACTIVE.store(active, Ordering::Relaxed);
 }
