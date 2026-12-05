@@ -184,6 +184,7 @@ All `LARP_*` variables below are allowlisted in `linux/run.sh` (short aliases fr
   - `F10`: Toggle live `larp` settings menu (writes to `settings.ini`).
   - `Alt+Enter`: Toggle borderless fullscreen (`LARP_DISPLAY_MODE=borderless` can also be used safely at startup).
 - **Controllers & KB+M**: DualSense/DualShock 4 controllers work natively over Bluetooth/USB HID; once a controller button is pressed in `LARP_CONTROLS=auto`, keyboard-to-pad fallback steps aside automatically. If your keyboard exposes a HID gamepad interface (for example, QMK/VIA keyboards such as the Keychron V6), `LARP_CONTROLS=auto` can treat that interface as an active controller and block KB+M; set `LARP_CONTROLS=mnk` so keyboard, Raw Input mouse, and gamepads all work simultaneously.
+- **Custom keybinds (`controls.ini`)**: copy [docs/controls.example.ini](controls.example.ini) to a path of your choice, for example `~/.config/larp/controls.ini`, and set `LARP_CONTROLS_INI` to it in `linux.env`. `linux/run.sh` converts the Linux path to the `Z:\` path `larp.exe` reads. The Windows instruction to place it next to `options.ini` does not apply to a Linux build.
 
 ---
 
