@@ -363,6 +363,8 @@
     "setting.sharpen_intensity.label": "Резкость (доп.)",
     "setting.small_cull_threshold.about": "Порог размера, ниже которого мелкие объекты не рисуются.",
     "setting.small_cull_threshold.label": "Отсечение мелочей",
+    "setting.speaker_gain.about": "Насколько громко звуки динамика контроллера (телефон, GPS, радио) воспроизводятся через динамик DualSense: усиление в дБ поверх громкости игры. Требуется DualSense по USB.",
+    "setting.speaker_gain.label": "Громкость динамика контроллера",
     "setting.ssro_sample_count.about": "Число сэмплов экранных отражений и затенения (SSRO).",
     "setting.ssro_sample_count.label": "Сэмплы SSRO",
     "setting.start_reason.no_update_hook": "нет хука обновления менеджера настроек",
