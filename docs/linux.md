@@ -114,7 +114,13 @@ Once configured, you can start the game simply with:
 |---|---|---|
 | [`linux/build.sh`](../linux/build.sh) | `--install-toolchain`, `--check-deps`, `--diag`, `--tracy` | Cross-compiles `larp.exe` (`x86_64-pc-windows-msvc`) and compiles `85` `.dxil` replacement shaders. |
 | [`linux/setup.sh`](../linux/setup.sh) | `--check`, `--non-interactive`, `--accept-d3dcompiler-license`, `--accept-dlss-license`, `--d3dcompiler <path>`, `--dlss-dir <dir>`, `--skip-d3dcompiler`, `--force-d3dcompiler`, `--skip-dlss`, `--force-dlss` | Walks through `~/.config/larp/linux.env`, initializes the Proton prefix, installs opt-in `d3dcompiler_47.dll` and `nvngx_dlss.dll`, and links NVIDIA driver DLLs. |
-| [`linux/run.sh`](../linux/run.sh) | `--dry-run`, `--print-env`, `--setup`, `--no-netns`, `--no-tail`, `--gpu auto\|nvidia\|amd`, `--profile release\|diag\|tracy`, `-- <larp args>` | Launches `larp.exe` under `umu-run` with isolated netns, GPU defaults, and failure diagnostics. |
+| [`linux/run.sh`](../linux/run.sh) | `--dry-run`, `--print-env`, `--setup`, `--rebuild`, `--no-netns`, `--no-tail`, `--gpu auto\|nvidia\|amd`, `--profile release\|diag\|tracy`, `-- <larp args>` | Launches `larp.exe` under `umu-run` with isolated netns, GPU defaults, and failure diagnostics. |
+
+### Which build runs
+
+`larp.exe` records the commit it was built from, followed by `-dirty` when the source (`apps`, `crates`, `shaders`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo`) differed from that commit. It shows the stamp in the window title after `larp`, on the first line of its output (`larp           14f14a4`) and in `larp.exe --version`. A build made outside a git checkout says `unknown`.
+
+`linux/run.sh` reads the stamp from the file and warns, on the terminal and in `play.log`, when `larp.exe` is not the build of the checkout: built from another commit, or built with or without uncommitted source changes that the checkout does not share. `linux/run.sh --rebuild` runs `linux/build.sh` for the selected `--profile` first and then launches the result.
 
 ---
 
