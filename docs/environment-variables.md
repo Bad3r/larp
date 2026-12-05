@@ -22,7 +22,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
+| `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard alongside any gamepad (needed when a keyboard advertises a HID gamepad interface, such as QMK/VIA Keychron boards); `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |
 | `LARP_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
 | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
@@ -89,6 +89,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_LEAVE_OUT` | `<hash1>,<hash2>` | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. |
 | `LARP_PRELOAD_THREADS` | `low`, `medium`, `high`, `max`, `<1..32>` | by processors and memory | Worker thread count for background shader/pipeline compilation. Unset: 75% of the logical processors (2 to 24), and one per logical processor while the game is held at its menu for the first compilation; both capped by installed memory (4 workers up to 16 GB, 6 up to 24 GB, 12 up to 32 GB, 16 up to 64 GB, 24 above). A value here sets one count for both. Each worker adds about 0.5 GB to `larp.exe` while compiling. |
 | `LARP_PIPELINE_HOLD_PRIORITY` | `below`, `normal` | `below` | Priority of the compilation workers while the game is held at its menu. `normal` competes with everything else running on the PC for the whole first compilation, for a gain of about 3% in the one measured pair of runs; after the hold the workers are always below normal. |
+| `LARP_SHADER_REPLACE` | `<dir>`, `0` | `Larp\bin\shader-replace` / `target/shader-replace` | Directory containing compiled **`.dxil`** replacement shaders (built by `linux/build.sh` on Linux; do not point at raw `.hlsl` sources). `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |
 | `LARP_PRELOAD` | `0`, `1` | `0` | Pipeline preload run: makes the pipelines earlier runs listed, saves the list and blobs, then exits before any input, so the next start's menu hold is short. `LARP_PRELOAD_FLUSH_S` (default `120`) is the longest wait for the blob writer before exiting; the run leaves as soon as every blob is written. |
 | `LARP_WORKER_STACK_MB` | `0`, `<1..1024>` | `64` under Wine, Rust default elsewhere | Stack size of the pipeline worker threads. Under Wine, vkd3d-proton's DXIL to SPIR-V translation can recurse past the 2 MiB default. Reserved, not committed. `0` = Rust default (2 MiB). |
 | `LARP_GUARD_HOT` | `<ms>`, `0` | `20` under Wine, `0` elsewhere | A guarded memory block the title writes again within this time of its guarding stays unguarded that long and is re-copied at each refresh instead. Fewer write faults and protection changes, which are far more costly under Wine. `0` = off. |
@@ -107,7 +108,6 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_D3D12_DEBUG` | `0`, `1` | `0` | Enables the Windows D3D12 debug layer (requires Graphics Tools optional feature). |
 | `LARP_D3D12_DRED` | set / unset | unset | Device-removed data: on a device removal the log names the command each list stopped at and the faulting GPU address. Small CPU cost. |
 | `LARP_BYTE_VIEWS` | `0` | unset (on where supported) | `0` makes every buffer view by element instead of `ID3D12Device15::TryCreateShaderResourceView` byte-offset views. For bisecting `0x887A0005`. |
-| `LARP_SHADER_REPLACE` | `<folder>`, `0` | `bin\shader-replace` | Folder of replacement shaders; `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |
 | `LARP_FAST_HEAP_TABLES` | `0`/`off` to disable (takes effect on restart) | on | Fast-path `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and `view_shifts`. |
 | `LARP_OPT_COPY_BATCH` | `0`/`off` to disable (takes effect on restart) | on | Unifies disjoint `pieces_send` + `small_send` + `heapfeed` copies into one `copy_send`, sorts/coalesces contiguous copies, and orders overlapping runs on one `ID3D12GraphicsCommandList7` with a `COPY_DEST` global enhanced barrier. |
 | `LARP_OPT_VIEW_MIRROR` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `null_for` D3D12 calls via per-slot `null_kind`, shadows `strides` to avoid no-op WC GPU memory flushes, and uses a lock-free `is_buffer` bitset in `HostHeap::note_buffer` (on top of 64-stripe `HostHeap::made`). |
@@ -127,6 +127,7 @@ Used by the Linux wrapper scripts (and stripped/translated cleanly before launch
 | `LARP_LINUX_CONFIG` | `~/.config/larp/linux.env` | Overrides path to the persistent Linux config file. |
 | `LARP_LINUX_GPU` | `auto` | Overrides GPU vendor detection (`auto`, `nvidia`, `amd`). |
 | `PROTONPATH` | auto-detected | Overrides the Steam Proton directory passed to `umu-run`. |
+| `WINEDLLOVERRIDES` | `dxgi=n,b;d3dcompiler_47=n,b` | Prepended by `linux/run.sh` (unless already specified) so DXVK `dxgi.dll` and native `d3dcompiler_47.dll` load instead of Wine builtins. |
 | `D3DCOMPILER_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in NuGet extraction of native x64 `d3dcompiler_47.dll` in `linux/setup.sh`. |
 | `DLSS_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in download of x64 `nvngx_dlss.dll` (`NVIDIA/DLSS` `v310.9.16`) in `linux/setup.sh`. |
 | `LARP_NO_NETNS` | `0` | Set `1` (or `--no-netns`) to disable `unshare --user --map-current-user --net` network isolation. |
