@@ -69,7 +69,9 @@ pub(crate) fn writes(state: u32) -> bool {
 
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// Phone-photo copies carry their own dedicated readback block so overlapping
+/// submissions never clobber an in-flight CPU landing.
+pub(crate) struct Back(Arc<buffers::Kept>, u64, Option<buffers::Block>);
 
 /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
 fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
@@ -245,13 +247,13 @@ pub(crate) fn behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for (i, (_, copy)) in kept.iter().enumerate() {
-        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
+    for (i, item) in kept.iter().enumerate() {
+        if !first_pointer(&kept, i, |item| Arc::as_ptr(&item.copy) as usize) {
             continue;
         }
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        let (there, back) = crate::barriers::bracket(&item.copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
-            moved.push(Arc::as_ptr(copy) as usize);
+            moved.push(Arc::as_ptr(&item.copy) as usize);
         }
         to.extend(there);
         from.extend(back);
@@ -264,23 +266,28 @@ pub(crate) fn behind(
         readbacks::record(list, &buffer_copies);
     });
     let Some(list) = list else {
-        buffers::not_recorded(&kept);
+        buffers::not_recorded(kept);
         readbacks::not_recorded(&buffer_copies);
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(
+            kept.into_iter()
+                .map(|item| Back(item.kept, frame, item.slot))
+                .collect(),
+        );
     }
     Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted (`buffers::ran`), and for phone-camera photo targets landed
+/// into title memory.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
-        buffers::ran(&k, sent);
+    for Back(k, sent, slot) in backs {
+        buffers::ran(&k, sent, slot);
     }
 }
 
