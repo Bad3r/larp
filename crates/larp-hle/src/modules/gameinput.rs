@@ -234,6 +234,13 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// Whether a pressed host pad suppresses keyboard/mouse fallback into pad slots.
+/// Explicit `LARP_CONTROLS=mnk` keeps KB+M active alongside any connected pad
+/// (including keyboards that expose a HID gamepad interface).
+fn suppress_keyboard_pad(host_pad_used: bool, mode: mouse::ControlsMode) -> bool {
+    host_pad_used && mode != mouse::ControlsMode::Mnk
+}
+
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
 /// a trigger or stick the keys drive taking the keys' value while held.
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
@@ -731,7 +738,11 @@ impl State {
         let any_pad = pads.iter().any(Option::is_some);
         // Until a host pad has pressed something: with a pad in the user's
         // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
+        let typed = if suppress_keyboard_pad(HOST_PAD_USED.load(Ordering::Relaxed), mouse::controls_mode()) {
+            PadState::default()
+        } else {
+            fallback(&keys)
+        };
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1660,5 +1671,21 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mouse::ControlsMode;
+    use super::suppress_keyboard_pad;
+
+    #[test]
+    fn mnk_mode_keeps_keyboard_active_when_pad_is_used() {
+        assert!(!suppress_keyboard_pad(false, ControlsMode::Auto));
+        assert!(!suppress_keyboard_pad(false, ControlsMode::Mnk));
+        assert!(!suppress_keyboard_pad(false, ControlsMode::Pad));
+        assert!(suppress_keyboard_pad(true, ControlsMode::Auto));
+        assert!(suppress_keyboard_pad(true, ControlsMode::Pad));
+        assert!(!suppress_keyboard_pad(true, ControlsMode::Mnk));
     }
 }
