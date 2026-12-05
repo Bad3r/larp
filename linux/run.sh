@@ -114,7 +114,7 @@ fi
 if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
   larp_reexec_in_nix "$REPO_ROOT" "$SCRIPT_PATH" "${ORIG_ARGS[@]}" || true
   printf 'error: umu-run is required to launch larp under Proton.\n' >&2
-  printf 'Install umu-launcher or run: nix develop "path:%s"\n' "$REPO_ROOT" >&2
+  printf 'Install umu-launcher, enter nix develop "path:%s", or set LARP_NIX_AUTO=1.\n' "$REPO_ROOT" >&2
   exit 1
 fi
 
@@ -365,7 +365,7 @@ declare -A LARP_LAUNCHER_VARS=(
   [LARP_LINUX_GPU]=1
   [LARP_LINUX_LOG]=1
   [LARP_NO_NETNS]=1
-  [LARP_NO_NIX_AUTO]=1
+  [LARP_NIX_AUTO]=1
   [LARP_VKD3D_PROTON_DIR]=1
 )
 
