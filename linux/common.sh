@@ -335,12 +335,13 @@ larp_reexec_in_nix() {
   local repo_root="$1"
   local script_path="$2"
   shift 2
-  if [[ "${LARP_NO_NIX_AUTO:-0}" == "1" || "${LARP_IN_NIX_SHELL:-0}" == "1" ]]; then
+  if [[ "${LARP_NIX_AUTO:-0}" != "1" || "${LARP_IN_NIX_SHELL:-0}" == "1" ]]; then
     return 1
   fi
   if ! command -v nix >/dev/null 2>&1; then
     return 1
   fi
+  printf 'info: entering Nix devShell (LARP_NIX_AUTO=1): nix develop "path:%s"\n' "$repo_root" >&2
   export LARP_IN_NIX_SHELL=1
   exec nix develop "path:$repo_root" -c "$script_path" "$@"
 }
