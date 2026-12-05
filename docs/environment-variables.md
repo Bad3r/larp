@@ -33,12 +33,13 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DS_LIGHTBAR` | `RRGGBB` hex or `off` | blue | Custom DualSense LED lightbar color (e.g. `FF0080`) or `off`. |
 | `LARP_SONY_PAD` | `0`, `1` | `1` on Wine | Direct-HID DualSense/DS4 stack via `Z:\dev\hidrawN` (avoids SDL/XInput conflicts). |
 | `LARP_DUALSENSE_RUMBLE` | `0`, `1` | `1` | Set `0` to disable HID motor rumble while keeping 4-channel USB audio haptics. |
+| `LARP_RUMBLE_GAIN` | `0.5`-`8` | `1` | Sony pad motor strength multiplier. |
 | `LARP_HAPTICS_GAIN_DB` | float (dB) | `8.0` | DualSense 4-channel 48 kHz USB audio haptics gain in dB. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs DualSense USB audio haptics initialization and routing events. |
 | `LARP_SPEAKER` | `0`, `1` | `1` | Routes controller-speaker audio (phone, GPS, radio) to the DualSense USB speaker. Needs a DualSense on USB at launch; without one the audio stays on the main output. |
 | `LARP_SPEAKER_GAIN_DB` | float (dB) | `10` | DualSense speaker gain in dB (also live in `F10` -> `Controller speaker volume`). |
 | `LARP_SPEAKER_SCANNER` | `0`, `1` | `0` | Set `1` to mirror police scanner audio onto the DualSense speaker. |
-| `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs decoded trigger/lightbar effect events from the title. |
+| `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs decoded trigger/lightbar effect events from the title and each change of a trigger's effect. |
 | `LARP_DUALSENSE_ICONS_PATH` | `<dir>` | `$LARP_LINUX_DATA/data/dualsense-icons` | Directory containing user-supplied `platform.ttpf` and/or `platform_ps5.input_icons.gfx`. |
 | `LARP_CONTROLS_INI` | `<path>` | `<larp>\controls.ini` | Explicit path to a custom `controls.ini` keybind file. |
 
