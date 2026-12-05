@@ -125,7 +125,14 @@ cargo build --release -p larp
 `larp` cross-compiles on Linux via `cargo-xwin` and runs under Proton (`umu-run`
 + `vkd3d-proton`). Users supply their own game files, Proton install, and
 optional GPU upscaler DLLs. See [docs/linux.md](docs/linux.md) for setup,
-Nix flake usage, and troubleshooting:
+`devenv` / `direnv` / Nix flake usage, and troubleshooting:
+
+```bash
+direnv allow      # optional: auto-loads devenv (or flake) on cd
+devenv shell -- larp-build --install-toolchain
+```
+
+Or run the standalone scripts directly:
 
 ```bash
 ./linux/build.sh --install-toolchain
