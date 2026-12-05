@@ -110,6 +110,7 @@ fn encode_windows_path(path: &Path) -> Vec<u16> {
 
 fn load_icons_from_dir(dir: &Path) -> Icons {
     let gfx_path = dir.join("platform_ps5.input_icons.gfx");
+    let mut gfx_missing = false;
     let gfx = match read_bounded_gfx(&gfx_path) {
         Ok(Some(bytes)) => Some(bytes),
         Ok(None) => {
@@ -119,11 +120,15 @@ fn load_icons_from_dir(dir: &Path) -> Icons {
             );
             None
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            gfx_missing = true;
+            None
+        }
         Err(e) => {
             tracing::warn!(
                 path = %gfx_path.display(),
                 %e,
-                "ps5 icons: missing platform_ps5.input_icons.gfx; keeping Xbox icons"
+                "ps5 icons: platform_ps5.input_icons.gfx not read; keeping Xbox icons"
             );
             None
         }
@@ -131,6 +136,24 @@ fn load_icons_from_dir(dir: &Path) -> Icons {
 
     let ttpf_path = dir.join("platform.ttpf");
     let ttpf_wide = ttpf_path.is_file().then(|| encode_windows_path(&ttpf_path));
+
+    // Either file is optional; only a directory with neither is a mistake.
+    if gfx_missing && ttpf_wide.is_none() {
+        tracing::warn!(
+            dir = %dir.display(),
+            "ps5 icons: neither platform_ps5.input_icons.gfx nor platform.ttpf is there; keeping Xbox icons"
+        );
+    } else if gfx_missing {
+        tracing::info!(
+            path = %gfx_path.display(),
+            "ps5 icons: no platform_ps5.input_icons.gfx; on-screen prompts stay Xbox"
+        );
+    } else if ttpf_wide.is_none() {
+        tracing::info!(
+            path = %ttpf_path.display(),
+            "ps5 icons: no platform.ttpf; the settings controller picture stays Xbox"
+        );
+    }
 
     if gfx.is_some() || ttpf_wide.is_some() {
         tracing::info!(
