@@ -15,6 +15,8 @@
 //! - `LARP_SONY_PAD=0`: disable native direct-HID Sony controller handling (use SDL/XInput).
 //! - `LARP_DUALSENSE_RUMBLE=0`: disable HID motor rumble (keeps pure 4-ch USB audio haptics
 //!   on DualSense; disables motor rumble on DualShock 4 as well).
+//! - `LARP_RUMBLE_GAIN`: motor level multiplier, 0.5 to 8 (default 1; VIctory-xmem's
+//!   `VICTORY_RUMBLE_GAIN` defaults to 2).
 //!
 //! Once [`crate::haptics`] has the controller-speaker path in place
 //! (`LARP_SPEAKER`), every USB output report to a DualSense also carries the
@@ -208,6 +210,26 @@ fn rumble_enabled() -> bool {
     *ON
 }
 
+/// `LARP_RUMBLE_GAIN`: motor level multiplier (default 1, 0.5 to 8).
+fn rumble_gain() -> f32 {
+    static GAIN: LazyLock<f32> = LazyLock::new(|| parse_rumble_gain(env_var("RUMBLE_GAIN").as_deref()));
+    *GAIN
+}
+
+/// A number out of range takes the nearest end of it (so `0` is 0.5, not the
+/// default); anything that is not a number is the default.
+fn parse_rumble_gain(text: Option<&str>) -> f32 {
+    text.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| !v.is_nan())
+        .unwrap_or(1.0)
+        .clamp(0.5, 8.0)
+}
+
+/// A motor level scaled by [`rumble_gain`].
+fn scaled(level: u8, gain: f32) -> u8 {
+    (f32::from(level) * gain).round().clamp(0.0, 255.0) as u8
+}
+
 pub fn active_kind() -> Option<PadKind> {
     match ACTIVE_KIND.load(Ordering::Relaxed) {
         1 => Some(PadKind::DualSense),
@@ -287,11 +309,24 @@ pub fn read_state() -> Option<HidPadState> {
     }
 }
 
+/// The state of the DualSense slot 0 is read from, or `None` when slot 0 is
+/// served by anything else. This is [`read_state`]'s test (a report within
+/// the last 3 seconds), the one `gameinput`'s Sony source routes slot 0 by:
+/// a DualSense that is open but has gone quiet does not count, as
+/// [`active_kind`] alone would have it.
+pub fn live_dualsense() -> Option<HidPadState> {
+    if active_kind() != Some(PadKind::DualSense) {
+        return None;
+    }
+    read_state()
+}
+
 pub fn set_rumble(low: u8, high: u8) {
     if !enabled() {
         return;
     }
-    let (low, high) = if rumble_enabled() { (low, high) } else { (0, 0) };
+    let gain = rumble_gain();
+    let (low, high) = if rumble_enabled() { (scaled(low, gain), scaled(high, gain)) } else { (0, 0) };
     let packed = (u32::from(low) << 8) | u32::from(high);
     if RUMBLE.swap(packed, Ordering::Relaxed) != packed {
         let (lock, cv) = &*OUT;
@@ -1202,6 +1237,23 @@ mod tests {
         assert_eq!((bt[6], bt[7]), (0x55, 0xAA));
         assert_eq!(&bt[8..11], &[0x11, 0x22, 0x33]);
         assert_eq!(u32::from_le_bytes(bt[74..78].try_into().unwrap()), crc32_bt(&bt[..74]));
+    }
+
+    #[test]
+    fn rumble_gain_scales_and_clamps() {
+        assert_eq!(parse_rumble_gain(None), 1.0);
+        assert_eq!(parse_rumble_gain(Some(" 2 ")), 2.0);
+        assert_eq!(parse_rumble_gain(Some("0.1")), 0.5);
+        assert_eq!(parse_rumble_gain(Some("100")), 8.0);
+        assert_eq!(parse_rumble_gain(Some("0")), 0.5);
+        assert_eq!(parse_rumble_gain(Some("-1")), 0.5);
+        assert_eq!(parse_rumble_gain(Some("inf")), 8.0);
+        assert_eq!(parse_rumble_gain(Some("NaN")), 1.0);
+        assert_eq!(parse_rumble_gain(Some("loud")), 1.0);
+        assert_eq!(scaled(100, 1.0), 100);
+        assert_eq!(scaled(100, 2.0), 200);
+        assert_eq!(scaled(200, 2.0), 255);
+        assert_eq!(scaled(0, 8.0), 0);
     }
 
     #[test]
