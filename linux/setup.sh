@@ -128,6 +128,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A function run inside $(...) works on a copy of CLEANUP, and the subshell
+# has no EXIT trap: the paths it registers would never be removed. Give such
+# a subshell its own list and trap.
+own_cleanup_in_subshell() {
+  if (( BASH_SUBSHELL > 0 )); then
+    CLEANUP=()
+    trap cleanup EXIT
+  fi
+}
+
 extract_tool() {
   if command -v unzip >/dev/null 2>&1; then
     printf 'unzip\n'
@@ -269,6 +279,7 @@ fetch_nuget_d3dcompiler() {
   local member="c/Redist/D3D/x64/d3dcompiler_47.dll"
   local tmp="${cached_dll}.part.$$"
   local ok=0
+  own_cleanup_in_subshell
 
   if [[ "$ACCEPT_D3DCOMPILER_LICENSE" != "1" ]]; then
     return 1
@@ -314,6 +325,7 @@ fetch_github_dlss() {
   local cached_dll="$cache_dir/nvngx_dlss.dll"
   local stamp="$cache_dir/nvngx_dlss.dll.sha256"
   local tmp="${cached_dll}.part.$$"
+  own_cleanup_in_subshell
 
   if [[ "$ACCEPT_DLSS_LICENSE" != "1" ]]; then
     return 1
