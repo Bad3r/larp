@@ -11,6 +11,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **HID gamepad keyboards (`LARP_CONTROLS=mnk`):** Keyboards that expose an analog/gamepad HID interface (for example, QMK/VIA boards such as the Keychron V6) can trip `LARP_CONTROLS=auto` into controller-only mode and block keyboard, mouse, and `F9`. Set `LARP_CONTROLS=mnk` to keep keyboard, Raw Input mouse, and connected gamepads active at the same time.
 
 ### Default PC Keyboard & Mouse Bindings
 
