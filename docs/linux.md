@@ -168,7 +168,8 @@ Once configured, you can start the game simply with:
   ```
 
   Place the resulting `inst/x64/d3d12.dll` and `d3d12core.dll` in `$LARP_LINUX_DATA/vkd3d-proton/` (or set `LARP_VKD3D_PROTON_DIR`); either wins over the shipped build. Optional `amdxcffx64.dll` for FSR 4 goes in `$LARP_LINUX_DATA/fsr4/` or `$LARP_LINUX_DATA/fsr/`. `linux/run.sh` installs them atomically into the prefix.
-- The log's `[launcher] vkd3d-proton=` line says which build a run used: `patched (<dir>)` or `Proton's own`. Without the patched build `VKD3D_FORCE_WAVE32` does nothing; the log says so, and an AMD run warns.
+- The log's `[launcher] vkd3d-proton=` line says which build `linux/run.sh` installed: `patched (<dir>)` or `Proton's own`. Without the patched build `VKD3D_FORCE_WAVE32` does nothing; the log says so, and an AMD run warns.
+- Proton's prefix setup copies its own `d3d12.dll` and `d3d12core.dll` into `system32` on every `umu-run` launch, after `linux/run.sh` installed the patched pair. The `[launcher] vkd3d-proton in the prefix after the run:` line therefore records which build the run really had, and the launcher warns when Proton replaced the patched build.
 - If you supply `amd_fidelityfx_loader_dx12.dll` and point `LARP_FSR_PATH` at its folder (as a `Z:\...` Windows path), `linux/run.sh` enables FSR upscaling automatically.
 
 ---
