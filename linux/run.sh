@@ -613,14 +613,12 @@ fi
 
 LAUNCH_LOG_LINE="$(wc -l < "$ACTUAL_LOG")"
 
-BATCH_ARGS=()
+LARP_EXE_QUOTED="$(larp_cmd_quote "$LARP_EXE_WIN")"
+LOG_WIN_QUOTED="$(larp_cmd_quote "$LOG_WIN")"
+BATCH_CMD_LINE="$LARP_EXE_QUOTED"
 for arg in "${RUN_ARGS[@]}"; do
-  # Quote any argument that contains spaces for cmd.exe.
-  if [[ "$arg" == *[[:space:]]* ]]; then
-    BATCH_ARGS+=("\"$arg\"")
-  else
-    BATCH_ARGS+=("$arg")
-  fi
+  qarg="$(larp_cmd_quote "$arg")"
+  BATCH_CMD_LINE+=" $qarg"
 done
 
 BATCH_FILE="$(mktemp -p "$LOCAL_CACHE_DIR" larp-launch.XXXXXX.cmd)"
@@ -628,9 +626,10 @@ BATCH_WIN="$(larp_to_wine_path "$BATCH_FILE")"
 
 cat > "$BATCH_FILE" <<EOF
 @echo off
-"$LARP_EXE_WIN" ${BATCH_ARGS[*]} >> "$LOG_WIN" 2>&1
+setlocal disabledelayedexpansion
+$BATCH_CMD_LINE >> $LOG_WIN_QUOTED 2>&1
 set LARP_RC=%ERRORLEVEL%
-echo [larp exited with code %LARP_RC%] >> "$LOG_WIN"
+echo [larp exited with code %LARP_RC%] >> $LOG_WIN_QUOTED
 exit /b %LARP_RC%
 EOF
 
