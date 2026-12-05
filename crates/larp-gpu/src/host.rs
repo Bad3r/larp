@@ -13641,12 +13641,17 @@ impl Host {
                 .to_ascii_lowercase();
             match display_mode.as_str() {
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    BORDERLESS_PENDING.store(true, Ordering::Release);
+                    if PostMessageW(
                         Some(hwnd),
                         WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
+                        WPARAM(WM_APP_BORDERLESS_MAGIC),
+                        LPARAM(0),
+                    )
+                    .is_err()
+                    {
+                        BORDERLESS_PENDING.store(false, Ordering::Release);
+                    }
                     tracing::info!(
                         mode = %display_mode,
                         "display mode: borderless fullscreen queued on window thread"
@@ -14454,6 +14459,33 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// Private message ID (`WM_APP + 0x4C`, inside `0x8000..=0xBFFF`) posted from
+/// the render thread to switch `hwnd` to borderless fullscreen on its own Win32
+/// message-loop thread.
+///
+/// Deferring through `PostMessageW` avoids cross-thread `SendMessage` deadlocks
+/// under Wine/Windows at startup (at the trade-off that initial frames may briefly
+/// appear framed until the window thread pumps messages). Pairing the message ID
+/// with [`WM_APP_BORDERLESS_MAGIC`] and the one-shot [`BORDERLESS_PENDING`] flag
+/// prevents consuming an unrelated `WM_APP + n` message belonging to the title.
+const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
+
+/// Magic `wparam` paired with [`WM_APP_BORDERLESS`] and [`BORDERLESS_PENDING`]
+/// so an unrelated `WM_APP + 0x4C` posted by the title passes through to its
+/// own window procedure untouched.
+const WM_APP_BORDERLESS_MAGIC: usize = 0x4C41_5250;
+
+static BORDERLESS_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn take_startup_borderless(hwnd: usize, message: u32, wparam: usize) -> bool {
+    message == WM_APP_BORDERLESS
+        && wparam == WM_APP_BORDERLESS_MAGIC
+        && hwnd != 0
+        && hwnd == SHOWN_IN.load(Ordering::Acquire)
+        && BORDERLESS_PENDING.swap(false, Ordering::AcqRel)
+}
+
 /// For the procedure of a window (the title's, through `larp-hle`, or
 /// ours), before anything else sees `message`: true if it is Alt+Enter or
 /// the deferred startup borderless message in the window the picture is
@@ -14463,9 +14495,6 @@ extern "system" fn window_proc(
 /// buffers keep the title's size and stretch to the window, as they do to
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
-/// Private message posted from the render thread to switch `hwnd` to
-/// borderless fullscreen safely on its own Win32 message-loop thread.
-const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 /// The window back as it was, if it is borderless ([`set_borderless`]).
 const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
 
@@ -14477,27 +14506,36 @@ pub fn set_borderless(on: bool) -> bool {
     if hwnd == 0 {
         return false;
     }
-    let message = if on { WM_APP_BORDERLESS } else { WM_APP_WINDOWED };
+    let message = if on {
+        BORDERLESS_PENDING.store(true, Ordering::Release);
+        WM_APP_BORDERLESS
+    } else {
+        WM_APP_WINDOWED
+    };
     // SAFETY: a plain post to the window the swap chain was made for.
-    unsafe {
+    let posted = unsafe {
         windows::Win32::UI::WindowsAndMessaging::PostMessageW(
             Some(HWND(hwnd as *mut std::ffi::c_void)),
             message,
-            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::WPARAM(WM_APP_BORDERLESS_MAGIC),
             windows::Win32::Foundation::LPARAM(0),
         )
         .is_ok()
+    };
+    if on && !posted {
+        BORDERLESS_PENDING.store(false, Ordering::Release);
     }
+    posted
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    if message == WM_APP_BORDERLESS {
+    if take_startup_borderless(hwnd as usize, message, wparam) {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
         }
         return true;
     }
-    if message == WM_APP_WINDOWED {
+    if message == WM_APP_WINDOWED && wparam == WM_APP_BORDERLESS_MAGIC {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             switch_borderless(HWND(hwnd));
         }
@@ -14683,6 +14721,51 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BORDERLESS_PENDING, SHOWN_IN, WM_APP_BORDERLESS, WM_APP_BORDERLESS_MAGIC,
+        take_startup_borderless,
+    };
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn startup_borderless_requires_magic_and_fires_once() {
+        const TARGET_HWND: usize = 0x1234_5678;
+        const OTHER_HWND: usize = 0x8765_4321;
+
+        SHOWN_IN.store(TARGET_HWND, Ordering::Release);
+        BORDERLESS_PENDING.store(true, Ordering::Release);
+
+        // Title collision on WM_APP_BORDERLESS without our magic wparam passes through.
+        assert!(!take_startup_borderless(TARGET_HWND, WM_APP_BORDERLESS, 0));
+        assert!(BORDERLESS_PENDING.load(Ordering::Acquire));
+
+        // Message addressed to another window passes through.
+        assert!(!take_startup_borderless(
+            OTHER_HWND,
+            WM_APP_BORDERLESS,
+            WM_APP_BORDERLESS_MAGIC,
+        ));
+        assert!(BORDERLESS_PENDING.load(Ordering::Acquire));
+
+        // Matching window, message, and magic consumes the one-shot startup request once.
+        assert!(take_startup_borderless(
+            TARGET_HWND,
+            WM_APP_BORDERLESS,
+            WM_APP_BORDERLESS_MAGIC,
+        ));
+        assert!(!BORDERLESS_PENDING.load(Ordering::Acquire));
+        assert!(!take_startup_borderless(
+            TARGET_HWND,
+            WM_APP_BORDERLESS,
+            WM_APP_BORDERLESS_MAGIC,
+        ));
+
+        SHOWN_IN.store(0, Ordering::Release);
     }
 }
 
