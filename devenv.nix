@@ -1,4 +1,7 @@
 { pkgs, ... }:
+let
+  toolchainChannel = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+in
 {
   packages = [
     pkgs.stdenv.cc
@@ -40,6 +43,6 @@
   };
 
   enterShell = ''
-    export RUSTUP_TOOLCHAIN="''${RUSTUP_TOOLCHAIN:-1.98.1}"
+    export RUSTUP_TOOLCHAIN="''${RUSTUP_TOOLCHAIN:-${toolchainChannel}}"
   '';
 }
