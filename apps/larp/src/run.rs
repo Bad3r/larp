@@ -147,7 +147,12 @@ pub fn run(
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
         let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
-            PromptsAsked::Auto => auto_prompt_style(),
+            // A replacement icon movie (LARP_DUALSENSE_ICONS_PATH) already draws
+            // PlayStation symbols in the stock Xbox frames.
+            PromptsAsked::Auto => auto_prompt_style().filter(|&style| {
+                style != larp_game::prompts::Style::PlayStation
+                    || !larp_hle::modules::ps5_icons::has_gfx_override()
+            }),
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
