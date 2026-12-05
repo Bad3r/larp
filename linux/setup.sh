@@ -27,7 +27,13 @@ D3DCOMPILER_URL="${D3DCOMPILER_URL:-https://api.nuget.org/v3-flatcontainer/micro
 
 DLSS_VERSION="${DLSS_VERSION:-v310.9.16}"
 DLSS_SHA256="${DLSS_SHA256:-d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e}"
-DLSS_URL="${DLSS_URL:-https://github.com/NVIDIA/DLSS/raw/$DLSS_VERSION/lib/Windows_x86_64/rel/nvngx_dlss.dll}"
+DLSS_BASE_URL="${DLSS_BASE_URL:-https://github.com/NVIDIA/DLSS/raw/$DLSS_VERSION/lib/Windows_x86_64/rel}"
+DLSS_URL="${DLSS_URL:-$DLSS_BASE_URL/nvngx_dlss.dll}"
+# Frame generation and ray reconstruction from the same release. The driver's
+# own copies stay the fallback; its nvngx_dlssg.dll 310.2.1 (driver 620.73)
+# failed every evaluation of larp's frame generation.
+DLSSG_SHA256="${DLSSG_SHA256:-8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7}"
+DLSSD_SHA256="${DLSSD_SHA256:-b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee}"
 
 usage() {
   cat <<'EOF'
@@ -35,15 +41,15 @@ Usage: linux/setup.sh [options]
 
 Interactive guided setup (when run in a terminal) or scripted setup for
 runtime directories, Proton prefix, native d3dcompiler_47.dll (host ray tracing),
-and optional NVIDIA DLSS (nvngx_dlss.dll + driver links) outside the larp repository.
+and optional NVIDIA DLSS (nvngx_dlss.dll, nvngx_dlssg.dll, nvngx_dlssd.dll) outside the larp repository.
 
 Options:
   --check                        Check current Linux setup status without modifying anything
   --non-interactive              Do not prompt interactively; use flags/env defaults only
   --dlss-dir <dir>               Symlink/install user-provided nvngx_dlss.dll from <dir>
-  --accept-dlss-license          Accept NVIDIA RTX SDKs license and fetch x64 nvngx_dlss.dll
+  --accept-dlss-license          Accept NVIDIA RTX SDKs license and fetch x64 nvngx_dlss/dlssg/dlssd.dll
   --skip-dlss                    Skip NVIDIA DLSS setup
-  --force-dlss                   Reinstall nvngx_dlss.dll even if already present
+  --force-dlss                   Reinstall the DLSS DLLs even if already present
   --d3dcompiler <path>           Install a user-provided 64-bit native d3dcompiler_47.dll
   --accept-d3dcompiler-license   Accept the Microsoft Windows SDK license and extract x64 d3dcompiler_47.dll
   --skip-d3dcompiler             Skip installation of native d3dcompiler_47.dll
@@ -320,10 +326,12 @@ fetch_nuget_d3dcompiler() {
   printf '%s\n' "$cached_dll"
 }
 
+# fetch_github_dlss <dll> <url> <sha256>: the cached, verified DLL's path.
 fetch_github_dlss() {
+  local dll="$1" url="$2" sha="$3"
   local cache_dir="$LARP_LINUX_CACHE/dlss"
-  local cached_dll="$cache_dir/nvngx_dlss.dll"
-  local stamp="$cache_dir/nvngx_dlss.dll.sha256"
+  local cached_dll="$cache_dir/$dll"
+  local stamp="$cache_dir/$dll.sha256"
   local tmp="${cached_dll}.part.$$"
   own_cleanup_in_subshell
 
@@ -332,7 +340,7 @@ fetch_github_dlss() {
   fi
 
   if larp_is_pe64 "$cached_dll" && ! larp_is_wine_builtin "$cached_dll" \
-      && [[ "$(cat "$stamp" 2>/dev/null || true)" == "$DLSS_SHA256" ]]; then
+      && [[ "$(cat "$stamp" 2>/dev/null || true)" == "$sha" ]]; then
     printf '%s\n' "$cached_dll"
     return 0
   fi
@@ -340,16 +348,16 @@ fetch_github_dlss() {
   mkdir -p "$cache_dir"
   CLEANUP+=("$tmp")
   rm -f "$tmp"
-  download_pinned "$DLSS_URL" "$tmp" "$DLSS_SHA256" || return 1
+  download_pinned "$url" "$tmp" "$sha" || return 1
 
   if ! larp_is_pe64 "$tmp" || larp_is_wine_builtin "$tmp"; then
     rm -f "$tmp"
-    printf 'error: downloaded nvngx_dlss.dll from %s is not a valid 64-bit PE DLL\n' "$DLSS_URL" >&2
+    printf 'error: downloaded %s from %s is not a valid 64-bit PE DLL\n' "$dll" "$url" >&2
     return 1
   fi
 
   mv -f "$tmp" "$cached_dll"
-  printf '%s\n' "$DLSS_SHA256" > "$stamp"
+  printf '%s\n' "$sha" > "$stamp"
   printf '%s\n' "$cached_dll"
 }
 
@@ -586,14 +594,6 @@ fi
 # --- NVIDIA DLSS (driver Wine DLLs + opt-in/user-supplied nvngx_dlss.dll) ---
 if [[ "$GPU_VENDOR" == "nvidia" && "$SKIP_DLSS" -eq 0 ]]; then
   nv_wine_dir="$(larp_find_nvidia_wine_dir || true)"
-  if [[ -n "$nv_wine_dir" ]]; then
-    for dll in nvngx_dlssg.dll nvngx_dlssd.dll; do
-      if [[ ! -e "$LARP_LINUX_DLSS_DIR/$dll" && -e "$nv_wine_dir/$dll" ]]; then
-        ln -s "$nv_wine_dir/$dll" "$LARP_LINUX_DLSS_DIR/$dll"
-        printf 'Linked %s -> %s\n' "$LARP_LINUX_DLSS_DIR/$dll" "$nv_wine_dir/$dll"
-      fi
-    done
-  fi
 
   DLSS_DEST="$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll"
   dlss_src="${DLSS_SOURCE_ARG:-${LARP_DLSS_SOURCE_DIR:-}}"
@@ -635,14 +635,18 @@ if [[ "$GPU_VENDOR" == "nvidia" && "$SKIP_DLSS" -eq 0 ]]; then
     fi
 
     if [[ ! -e "$DLSS_DEST" || "$FORCE_DLSS" -eq 1 ]]; then
-      dlss_fetched="$(fetch_github_dlss || true)"
+      dlss_fetched="$(fetch_github_dlss nvngx_dlss.dll "$DLSS_URL" "$DLSS_SHA256" || true)"
       if [[ -n "$dlss_fetched" ]]; then
         if [[ ! -f "$dlss_fetched" ]] || ! larp_is_pe64 "$dlss_fetched" || larp_is_wine_builtin "$dlss_fetched"; then
           printf 'error: %s is not a valid x64 nvngx_dlss.dll.\n' "$dlss_fetched" >&2
           exit 1
         fi
-        larp_install_if_changed "$dlss_fetched" "$DLSS_DEST" 1
-        printf 'Installed x64 nvngx_dlss.dll into %s.\n' "$DLSS_DEST"
+        if [[ -f "$DLSS_DEST" && ! -L "$DLSS_DEST" ]] && cmp -s "$dlss_fetched" "$DLSS_DEST"; then
+          printf 'nvngx_dlss.dll in %s is already %s.\n' "$LARP_LINUX_DLSS_DIR" "$DLSS_VERSION"
+        else
+          larp_install_if_changed "$dlss_fetched" "$DLSS_DEST" 1
+          printf 'Installed x64 nvngx_dlss.dll (%s) into %s.\n' "$DLSS_VERSION" "$DLSS_DEST"
+        fi
       elif [[ ! -e "$DLSS_DEST" ]]; then
         cat <<EOF
 note: nvngx_dlss.dll was not found in $LARP_LINUX_DLSS_DIR.
@@ -656,6 +660,43 @@ EOF
       fi
     fi
   fi
+
+  # nvngx_dlssg.dll (frame generation) and nvngx_dlssd.dll (ray reconstruction):
+  # NVIDIA/DLSS's when its license is accepted, else a link to the driver's.
+  # A link into the driver's directory is replaced by the download; a file of
+  # the user's only with --force-dlss.
+  for dll in nvngx_dlssg.dll nvngx_dlssd.dll; do
+    dest="$LARP_LINUX_DLSS_DIR/$dll"
+    case "$dll" in
+      nvngx_dlssg.dll) sha="$DLSSG_SHA256" ;;
+      nvngx_dlssd.dll) sha="$DLSSD_SHA256" ;;
+    esac
+    driver_link=0
+    if [[ -L "$dest" && -n "$nv_wine_dir" && "$(readlink "$dest")" == "$nv_wine_dir/$dll" ]]; then
+      driver_link=1
+    fi
+    if [[ "$ACCEPT_DLSS_LICENSE" == "1" ]] && [[ ! -e "$dest" || "$driver_link" -eq 1 || "$FORCE_DLSS" -eq 1 ]]; then
+      fetched="$(fetch_github_dlss "$dll" "$DLSS_BASE_URL/$dll" "$sha" || true)"
+      if [[ -n "$fetched" ]]; then
+        if [[ -f "$dest" && ! -L "$dest" ]] && cmp -s "$fetched" "$dest"; then
+          printf '%s in %s is already %s.\n' "$dll" "$LARP_LINUX_DLSS_DIR" "$DLSS_VERSION"
+        else
+          larp_install_if_changed "$fetched" "$dest" 1
+          printf 'Installed x64 %s (%s) into %s.\n' "$dll" "$DLSS_VERSION" "$dest"
+        fi
+        continue
+      fi
+      printf 'warning: %s from NVIDIA/DLSS %s could not be fetched; keeping what %s has.\n' "$dll" "$DLSS_VERSION" "$LARP_LINUX_DLSS_DIR" >&2
+    fi
+    if [[ ! -e "$dest" && -n "$nv_wine_dir" && -e "$nv_wine_dir/$dll" ]]; then
+      ln -s "$nv_wine_dir/$dll" "$dest"
+      printf 'Linked %s -> %s\n' "$dest" "$nv_wine_dir/$dll"
+      driver_link=1
+    fi
+    if [[ "$driver_link" -eq 1 && "$ACCEPT_DLSS_LICENSE" != "1" ]]; then
+      printf "note: %s is the NVIDIA driver's copy; DLSS_ACCEPT_LICENSE=1 linux/setup.sh installs NVIDIA/DLSS %s's.\n" "$dll" "$DLSS_VERSION"
+    fi
+  done
 fi
 
 printf '\nSetup complete.\n'
