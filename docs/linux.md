@@ -55,7 +55,7 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
    ./linux/build.sh --install-toolchain
    ```
 
-   Pass `--diag` for diagnostics builds or `--tracy` for Tracy builds.
+   Pass `--diag` for diagnostics builds or `--tracy` for Tracy builds. `linux/build.sh` compiles the `.hlsl` sources into `.dxil` binaries under `target/shader-replace/`, and `linux/run.sh` points `LARP_SHADER_REPLACE` to that compiled `.dxil` directory automatically.
 
 2. **Run the guided interactive setup (Proton prefix, config, `d3dcompiler_47.dll`, and NVIDIA DLSS):**
 
@@ -104,7 +104,7 @@ Once configured, you can start the game simply with:
 ./linux/run.sh
 ```
 
-`linux/run.sh` automatically exposes non-standard directories (and any resolved symlink targets, such as external DLSS DLLs) to Proton's `steamrt4` container via `PRESSURE_VESSEL_FILESYSTEMS_RW`. Unrecognized `LARP_*` environment variables outside the explicit runtime allowlist are stripped with a warning before launching `larp.exe`.
+`linux/run.sh` automatically populates `PRESSURE_VESSEL_FILESYSTEMS_RW` with non-standard directories outside `$HOME` and `/tmp` (such as `/games`, `/mnt`, `/data`, `/run/media/...`, or resolved external DLSS symlink targets) for Proton's `steamrt4` container. Because `steamrt4` already shares `$HOME` (under default `--share-home`) and `/tmp`, `PRESSURE_VESSEL_FILESYSTEMS_RW` stays empty by design when all configured paths live inside `$HOME` or `/tmp`. Unrecognized `LARP_*` environment variables outside the explicit runtime allowlist are stripped with a warning before launching `larp.exe`.
 
 ---
 
@@ -134,6 +134,7 @@ Once configured, you can start the game simply with:
 - **Isolated network namespace**: `linux/run.sh` runs `umu-run` inside `unshare --user --map-current-user --net` by default, preventing outbound crash uploads (such as Backtrace) without breaking X11 or host audio. Pass `--no-netns` or set `LARP_NO_NETNS=1` to run in the host network namespace.
 - **Controller hotplug in netns**: when network isolation is active, `linux/run.sh` sets `SDL_JOYSTICK_DISABLE_UDEV=1` (unless overridden to `0`) so SDL watches `/dev/input` instead of udev netlink sockets. If Wine detects an isolated namespace without `SDL_JOYSTICK_DISABLE_UDEV`, a startup diagnostic logs a warning.
 - **Runtime stability env defaults**: `GLIBC_TUNABLES="glibc.pthread.rseq=0"` and `DISABLE_LSFGVK=1` are exported by default unless already set.
+- **DLL override defaults (`WINEDLLOVERRIDES`)**: `dxgi=n,b` and `d3dcompiler_47=n,b` are prepended by default (unless `dxgi` or `d3dcompiler_47` is already specified) so DXVK's `dxgi.dll` and native Microsoft `d3dcompiler_47.dll` load instead of Wine builtins.
 
 ---
 
@@ -182,13 +183,15 @@ All `LARP_*` variables below are allowlisted in `linux/run.sh` (short aliases fr
   - `F9`: Toggle performance overlay.
   - `F10`: Toggle live `larp` settings menu (writes to `settings.ini`).
   - `Alt+Enter`: Toggle borderless fullscreen (`LARP_DISPLAY_MODE=borderless` can also be used safely at startup).
-- **Controllers & KB+M**: DualSense/DualShock 4 controllers work natively over Bluetooth/USB HID; once a controller button is pressed, keyboard-to-pad fallback steps aside automatically.
+- **Controllers & KB+M**: DualSense/DualShock 4 controllers work natively over Bluetooth/USB HID; once a controller button is pressed in `LARP_CONTROLS=auto`, keyboard-to-pad fallback steps aside automatically. If your keyboard exposes a HID gamepad interface (for example, QMK/VIA keyboards such as the Keychron V6), `LARP_CONTROLS=auto` can treat that interface as an active controller and block KB+M; set `LARP_CONTROLS=mnk` so keyboard, Raw Input mouse, and gamepads all work simultaneously.
 
 ---
 
 ## Troubleshooting
 
-- **Host ray tracing says `disabled` / `Load4` shader compile error**: run `D3DCOMPILER_ACCEPT_LICENSE=1 ./linux/setup.sh` (or `./linux/setup.sh --d3dcompiler /path/to/d3dcompiler_47.dll`) so native Microsoft `d3dcompiler_47.dll` is installed in the Wine prefix. Wine's builtin `d3dcompiler_47.dll` (`vkd3d-shader`) cannot compile `RWByteAddressBuffer::Load4`.
+- **Pre-draw crash inside `libvkd3d-1.dll` (`dxgi.dll` on the stack)**: Wine's builtin `dxgi.dll` loaded instead of DXVK's `dxgi.dll`. `linux/run.sh` sets `WINEDLLOVERRIDES="dxgi=n,b;d3dcompiler_47=n,b"` automatically; manual Proton or Wine launches must export `WINEDLLOVERRIDES="dxgi=n,b;d3dcompiler_47=n,b"`.
+- **Host ray tracing says `disabled` / `E5005: Method 'Load4' is not defined`**: Wine's builtin `d3dcompiler_47.dll` (`vkd3d-shader`) cannot compile `RWByteAddressBuffer::Load4`, which drops host ray tracing. Run `D3DCOMPILER_ACCEPT_LICENSE=1 ./linux/setup.sh` (or `./linux/setup.sh --d3dcompiler /path/to/d3dcompiler_47.dll`) to install native x64 Microsoft `d3dcompiler_47.dll` (`tier=1.2` RT active) into the prefix.
+- **`Error: no replacement shaders` on manual launches**: `LARP_SHADER_REPLACE` must point to the compiled `.dxil` directory (`target/shader-replace/` generated by `linux/build.sh`), not the `.hlsl` source directory. `linux/run.sh` sets this automatically.
 - **`int3` / `0x80000003` (`+0x247af2d`) crash at startup with custom resolution**: `v4+` fixed standard 16:9 custom resolutions (`1440p`/`1080p`/`936p`/`720p`) via legacy UI layout + aligned UI memory pools, while older builds or unsupported sizes still assert. Delete any custom `resolution = ...` line in `$LARP_LINUX_DATA/data/7952987A/settings.ini` and use `LARP_UPSCALER_SCALE` (`quality`, `balanced`, `performance`, `ultra performance`) if a startup assert occurs.
 - **DualSense / DS4 `failed to open hidraw node` warning**: ensure your user can read/write `/dev/hidraw*` devices (install your distro's `steam-devices` / udev `uaccess` rules and reconnect the controller), or set `LARP_SONY_PAD=0` to use SDL3/XInput.
 - **Inspecting crashes & logs**: `linux/run.sh` writes each launch to `$LARP_LINUX_DATA/logs/play-YYYYMMDD-HHMMSS.log` (symlinked at `$LARP_LINUX_DATA/play.log`) and prints the last error lines on failure.
