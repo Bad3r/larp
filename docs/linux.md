@@ -12,7 +12,7 @@ This repository contains **zero** game files, Windows system DLLs, MSVC/Windows 
 - **Proton**: installed locally through Steam (`Proton - Experimental` recommended).
 - **Windows cross-compilation SDK**: downloaded locally at build time by `cargo-xwin` into your user cache (never committed to the repo).
 - **Native `d3dcompiler_47.dll`**: extracted opt-in into your Proton prefix from the SHA-256-pinned `Microsoft.Windows.SDK.CPP` NuGet package (`D3DCOMPILER_ACCEPT_LICENSE=1 linux/setup.sh`) or copied from a user-supplied x64 DLL (`linux/setup.sh --d3dcompiler /path/to/d3dcompiler_47.dll`).
-- **Optional NVIDIA DLSS / AMD FSR DLLs**: `nvngx_dlssg.dll` and `nvngx_dlssd.dll` come from your installed NVIDIA driver's Wine directory, while `nvngx_dlss.dll` can be downloaded opt-in from the SHA-256-pinned official `NVIDIA/DLSS` (`v310.9.16`) release (`DLSS_ACCEPT_LICENSE=1 linux/setup.sh`) or linked from your own copy (`--dlss-dir /path/to/dir`). AMD FidelityFX DLLs must be supplied by the user.
+- **Optional NVIDIA DLSS / AMD FSR DLLs**: `nvngx_dlss.dll`, `nvngx_dlssg.dll` (frame generation) and `nvngx_dlssd.dll` (ray reconstruction) can be downloaded opt-in from the SHA-256-pinned official `NVIDIA/DLSS` (`v310.9.16`) release (`DLSS_ACCEPT_LICENSE=1 linux/setup.sh`); `nvngx_dlss.dll` can also be linked from your own copy (`--dlss-dir /path/to/dir`). Without the download, `nvngx_dlssg.dll` and `nvngx_dlssd.dll` link to your NVIDIA driver's Wine directory; the driver's `nvngx_dlssg.dll` 310.2.1 (driver 620.73) fails larp's frame generation (`0xbad00005`, "cached size cannot be zero"), and the download replaces such a link. AMD FidelityFX DLLs must be supplied by the user.
 
 Runtime caches, saves, logs, and the Proton prefix are always kept outside the repository because of `.larp-root` (`~/.local/share/larp` and `~/.cache/larp` by default, or `LARP_HOME` if configured).
 
@@ -113,7 +113,7 @@ Once configured, you can start the game simply with:
 | Script | Key Flags | Purpose |
 |---|---|---|
 | [`linux/build.sh`](../linux/build.sh) | `--install-toolchain`, `--check-deps`, `--diag`, `--tracy` | Cross-compiles `larp.exe` (`x86_64-pc-windows-msvc`) and compiles `85` `.dxil` replacement shaders. |
-| [`linux/setup.sh`](../linux/setup.sh) | `--check`, `--non-interactive`, `--accept-d3dcompiler-license`, `--accept-dlss-license`, `--d3dcompiler <path>`, `--dlss-dir <dir>`, `--skip-d3dcompiler`, `--force-d3dcompiler`, `--skip-dlss`, `--force-dlss` | Walks through `~/.config/larp/linux.env`, initializes the Proton prefix, installs opt-in `d3dcompiler_47.dll` and `nvngx_dlss.dll`, and links NVIDIA driver DLLs. |
+| [`linux/setup.sh`](../linux/setup.sh) | `--check`, `--non-interactive`, `--accept-d3dcompiler-license`, `--accept-dlss-license`, `--d3dcompiler <path>`, `--dlss-dir <dir>`, `--skip-d3dcompiler`, `--force-d3dcompiler`, `--skip-dlss`, `--force-dlss` | Walks through `~/.config/larp/linux.env`, initializes the Proton prefix, installs opt-in `d3dcompiler_47.dll` and `nvngx_dlss.dll`/`nvngx_dlssg.dll`/`nvngx_dlssd.dll`, and links NVIDIA driver DLLs when those are not downloaded. |
 | [`linux/run.sh`](../linux/run.sh) | `--dry-run`, `--print-env`, `--setup`, `--rebuild`, `--no-netns`, `--no-tail`, `--gpu auto\|nvidia\|amd`, `--profile release\|diag\|tracy`, `-- <larp args>` | Launches `larp.exe` under `umu-run` with isolated netns, GPU defaults, and failure diagnostics. |
 
 ### Which build runs
