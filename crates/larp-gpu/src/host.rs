@@ -1417,10 +1417,11 @@ pub(crate) fn removal_context() -> String {
         _ => "copying back what a submission wrote",
     };
     let mut text = format!(
-        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::removal_note(),
+        crate::dlssfg::removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
@@ -9128,6 +9129,10 @@ impl Host {
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
+    fn execute_with(&self, submitted: std::sync::MutexGuard<'_, [u64; 2]>, runs: &[&HostList]) {
+        let _ = self.submit_locked(submitted, runs, false, false, crate::queues::GRAPHICS, [0; 2], 0);
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// other queue has run what is signalled on its fence up to `value` (a
     /// value signalled already): a wait on the queue, unless it was told
@@ -9588,14 +9593,58 @@ impl Host {
         drop(submitted);
     }
 
+    /// Runs `f` with `self.submitted` held, passing a mutable slice of the
+    /// two queues' last signalled fence values.
+    pub(crate) fn with_submitted<R>(&self, f: impl FnOnce(&mut [u64; 2]) -> R) -> R {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut submitted)
+    }
+
+    /// Under `self.submitted`: orders the graphics queue behind the newest
+    /// active `COMPUTE` flight whose fence is unwaited and whose tracked
+    /// textures touch any `HostTexture` pointer key in `keys` (or has no
+    /// `Touch` metadata).
+    pub(crate) fn order_present_behind_compute(&self, keys: &[usize]) {
+        if keys.is_empty() {
+            return;
+        }
+        let latest = self
+            .flights(crate::queues::COMPUTE, 0, |flights, waited| {
+                flights
+                    .iter()
+                    .rev()
+                    .find(|&&(fence, touch)| {
+                        fence > waited
+                            && touch.is_none_or(|t| keys.iter().any(|k| t.textures.contains_key(k)))
+                    })
+                    .map(|&(fence, _)| fence)
+            })
+            .flatten();
+        if let Some(latest) = latest {
+            self.order(crate::queues::GRAPHICS, latest, crate::queues::WHY_SHARED);
+        }
+    }
+
     /// Runs `list`, a closed list of frame generation's
-    /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
-    /// it so far, and signals `fence` with `value` behind it. The list
-    /// reads the texture the title presents and textures of the caller's
-    /// own, and writes those and the swap chain's buffer: nothing a flight
-    /// lands, so it is no flight and nothing settles for it.
+    /// (`crate::dlssfg`), on the graphics queue under `self.submitted`,
+    /// behind everything sent to it so far, and signals `fence` with `value`
+    /// behind it. The list reads textures of the caller's own (or writes the
+    /// swap chain's buffer): nothing a flight lands, so it is no flight and
+    /// nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        // SAFETY: a closed list, our queue and the caller's fence.
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.run_own_locked(&mut submitted, list, fence, value)
+    }
+
+    /// As [`Host::run_own`], when the caller already holds `self.submitted`.
+    pub(crate) fn run_own_locked(
+        &self,
+        _submitted: &mut [u64; 2],
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        // SAFETY: a closed list, our queue and the caller's fence, under `self.submitted`.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
@@ -9609,9 +9658,15 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
+    #[allow(dead_code)]
     fn execute_own(&self, list: &HostList) -> u64 {
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.execute_own_with(submitted, list)
+    }
+
+    fn execute_own_with(&self, submitted: std::sync::MutexGuard<'_, [u64; 2]>, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2]) else {
+        let Some((submitted, sent)) = self.submit_locked(submitted, &[list], true, true, crate::queues::GRAPHICS, [0; 2], 0) else {
             return 0;
         };
         let number = sent.number;
@@ -9691,6 +9746,31 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        #[cfg(feature = "diagnostics")]
+        let called = std::time::Instant::now();
+        // One submission at a time from preparation to copy-back: snapshots
+        // and the ranges shaders write are per host copy, not per submission.
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let lock_us = called.elapsed().as_micros() as u64;
+        #[cfg(not(feature = "diagnostics"))]
+        let lock_us = 0;
+        self.submit_locked(submitted, runs, late, own, queue, after, lock_us)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_locked<'a>(
+        &'a self,
+        mut submitted: std::sync::MutexGuard<'a, [u64; 2]>,
+        runs: &[&HostList],
+        late: bool,
+        own: bool,
+        queue: usize,
+        after: [u64; 2],
+        lock_us: u64,
+    ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = lock_us;
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -9699,14 +9779,9 @@ impl Host {
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
         #[cfg(feature = "diagnostics")]
-        let called = std::time::Instant::now();
-        #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
-        // One submission at a time from preparation to copy-back: snapshots
-        // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -9797,7 +9872,7 @@ impl Host {
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
-        let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
+        let (lock, before) = (lock_us, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
@@ -12718,6 +12793,13 @@ fn flights_of(line: &Line) -> Vec<&Flight> {
 /// first `noted` flights in a diagnostics build, the commands it noted
 /// (`LARP_D3D12_DRED`). `what` heads every line; `error` says them as
 /// errors, else as warnings.
+fn format_own_flight(what: &str, number: u64, queue: usize, fence: u64) -> String {
+    format!(
+        "{what}, submission {number} ({} queue, fence {fence}): own list (0 title lists)",
+        crate::queues::name(queue)
+    )
+}
+
 fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
     macro_rules! say {
         ($($t:tt)*) => {
@@ -12729,6 +12811,10 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
     for (i, f) in flights.iter().enumerate() {
         #[cfg(not(feature = "diagnostics"))]
         let _ = (i, noted);
+        if f.order.is_empty() {
+            say!("{}", format_own_flight(what, f.number, f.queue, f.fence));
+            continue;
+        }
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
             let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -14069,7 +14155,7 @@ impl Host {
     /// diagnostics builds, whether the frame was black.
     pub(crate) fn present(
         &self,
-        shown: &crate::resource::HostTexture,
+        shown: &std::sync::Arc<crate::resource::HostTexture>,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
@@ -14083,7 +14169,7 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        let over: Vec<(&std::sync::Arc<crate::resource::HostTexture>, DXGI_FORMAT, u32, u32)> = over
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
@@ -14095,7 +14181,7 @@ impl Host {
                     }
                     return None;
                 };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
+                Some((plane, viewed, of.Width as u32, of.Height))
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
@@ -14136,7 +14222,9 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize(self) {
+                return None;
+            }
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
@@ -14156,7 +14244,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize(self) {
+                return None;
+            }
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -14222,74 +14312,92 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
-            let list = &copy.list;
-            // Its card time under its own name; it goes with the
-            // submission made of it below (`crate::cardzones::layer`).
-            crate::cardzones::layer(list, false, "layer: the present's copy");
-            let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
-            let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
-            for plane in &over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
-                read.extend(there);
-                unread.extend(from);
+            let over_arcs: Vec<std::sync::Arc<crate::resource::HostTexture>> =
+                over.iter().map(|plane| plane.0.clone()).collect();
+            let mut keys = Vec::with_capacity(1 + over_arcs.len());
+            keys.push(std::sync::Arc::as_ptr(shown) as usize);
+            for plane in &over_arcs {
+                keys.push(std::sync::Arc::as_ptr(plane) as usize);
             }
-            crate::barriers::record_textures(list, &read);
-            // The picture: the first plane, then the others over it. With
-            // planes drawn, a saved frame is read from the picture.
-            let drawn = !whole || !over.is_empty();
-            let mut state = D3D12_RESOURCE_STATE_PRESENT;
-            let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                list.ResourceBarrier(&[transition(&back, *state, next)]);
-                *state = next;
-            };
-            if whole {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
-            }
-            if drawn {
-                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
-                }
+            copy.hold(Box::new((shown.clone(), over_arcs)));
+            #[cfg(feature = "diagnostics")]
+            let probe;
+            #[cfg(feature = "diagnostics")]
+            let rows;
+            let (flown, capture, overlay) = {
+                let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                self.order_present_behind_compute(&keys);
+                let list = &copy.list;
+                // Its card time under its own name; it goes with the
+                // submission made of it below (`crate::cardzones::layer`).
+                crate::cardzones::layer(list, false, "layer: the present's copy");
+                let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+                let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                    read.extend(there);
+                    unread.extend(from);
                 }
-            }
-            let capture = crate::capture::wanted(frame)
-                .then(|| {
-                    if drawn {
-                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        crate::capture::read_back(&self.device, list, &back)
-                    } else {
-                        crate::capture::read_back(&self.device, list, texture)
+                crate::barriers::record_textures(list, &read);
+                // The picture: the first plane, then the others over it. With
+                // planes drawn, a saved frame is read from the picture.
+                let drawn = !whole || !over.is_empty();
+                let mut state = D3D12_RESOURCE_STATE_PRESENT;
+                let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
+                    list.ResourceBarrier(&[transition(&back, *state, next)]);
+                    *state = next;
+                };
+                if whole {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list.CopyResource(&back, texture);
+                }
+                if drawn {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    if !whole {
+                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                     }
-                })
-                .flatten();
-            if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-            }
-            // The layer's panel over the frame, if one shows.
-            let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
-            #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
-            // Diagnostics: rows for the pass recorder's flash detector.
-            #[cfg(feature = "diagnostics")]
-            let rows = crate::passrec::rows(list, texture, frame);
-            crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
-            crate::cardzones::layer_close(list);
-            copy.close();
-            let flown = match slot {
-                Some(i) => {
-                    let flown = self.execute_own(copy);
-                    p.ahead[i].1 = flown;
-                    flown
+                    for plane in &over {
+                        crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    }
                 }
-                None => {
-                    self.execute(&[copy]);
-                    0
+                let capture = crate::capture::wanted(frame)
+                    .then(|| {
+                        if drawn {
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            crate::capture::read_back(&self.device, list, &back)
+                        } else {
+                            crate::capture::read_back(&self.device, list, texture)
+                        }
+                    })
+                    .flatten();
+                if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 }
+                // The layer's panel over the frame, if one shows.
+                let overlay =
+                    if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+                #[cfg(feature = "diagnostics")]
+                {
+                    probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+                    // Diagnostics: rows for the pass recorder's flash detector.
+                    rows = crate::passrec::rows(list, texture, frame);
+                }
+                crate::barriers::record_textures(list, &unread);
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+                crate::cardzones::layer_close(list);
+                copy.close();
+                let flown = match slot {
+                    Some(i) => {
+                        let flown = self.execute_own_with(submitted, copy);
+                        p.ahead[i].1 = flown;
+                        flown
+                    }
+                    None => {
+                        self.execute_with(submitted, &[copy]);
+                        0
+                    }
+                };
+                (flown, capture, overlay)
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
@@ -15883,6 +15991,60 @@ mod tests {
         ));
 
         SHOWN_IN.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn removal_context_includes_dlssfg_diagnostic_snapshot() {
+        let text = super::removal_context();
+        assert!(text.contains("dlssfg("), "missing dlssfg snapshot in: {text}");
+    }
+
+    #[test]
+    fn own_flight_with_empty_order_formats_explicit_line() {
+        let line = super::format_own_flight("landing at the removal", 61600, crate::queues::GRAPHICS, 78624);
+        assert!(line.contains("submission 61600"));
+        assert!(line.contains("fence 78624"));
+        assert!(line.contains("own list (0 title lists)"));
+    }
+
+    #[test]
+    fn say_flights_handles_crash_log_flight_counts_and_empty_order_flights() {
+        use super::{Flight, say_flights};
+        let mut flights = Vec::new();
+        for n in 61590..=61600u64 {
+            flights.push(Flight {
+                number: n,
+                queue: crate::queues::GRAPHICS,
+                fence: 78611 + (n - 61590),
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                closed: Vec::new(),
+                backs: Vec::new(),
+                touch: None,
+                layers: Vec::new(),
+                sent_at: crate::cardzones::Sending::default(),
+            });
+        }
+        let refs: Vec<&Flight> = flights.iter().collect();
+        say_flights(&refs, "landing at the removal", 3, true);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; HostList hold retention and submitted serialization"]
+    fn host_list_hold_and_with_submitted_serialize_present_helpers() {
+        let host = super::host().unwrap();
+        let list = host.new_list().unwrap();
+        let token = std::sync::Arc::new(());
+        list.hold(Box::new(token.clone()));
+        assert_eq!(std::sync::Arc::strong_count(&token), 2);
+        host.with_submitted(|_submitted| {
+            host.order_present_behind_compute(&[0x1234]);
+        });
+        list.close();
+        list.reset();
+        assert_eq!(std::sync::Arc::strong_count(&token), 1);
     }
 }
 
