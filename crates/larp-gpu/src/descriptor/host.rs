@@ -1243,6 +1243,7 @@ impl HostHeap {
             crate::texevents::nulled_naming((tag == VIEW_TAG).then(|| view_at(i, generation)).flatten().as_ref());
         }
         self.unmake(index);
+        crate::rt::unshow(handle);
         true
     }
 
@@ -1847,6 +1848,7 @@ impl HostHeap {
                 // a hold of it is over; the title's write ends it, not a bind.)
                 crate::texevents::not_held(handle);
             }
+            crate::rt::unshow(handle);
             return None;
         };
         if !again && prev_made == key {
@@ -1947,6 +1949,7 @@ impl HostHeap {
             }
             // With the bytes a raw buffer view begins early by.
             let kept = if later {
+                crate::rt::unshow(handle);
                 None
             } else if let Some(title) = super::structure_address(&view) {
                 // A structure view: the host top level at its address
@@ -1955,6 +1958,7 @@ impl HostHeap {
                 crate::rt::show(handle, title, self.cpu(index))
                     .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
+                crate::rt::unshow(handle);
                 // A placed texture of the registry (every such record was
                 // judged above): the texture `crate::texevents::hold` found
                 // for it, under which it noted the slot in the same step,
@@ -1978,6 +1982,7 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
+                crate::rt::unshow(handle);
                 make(&view, self.cpu(index))
             };
             let mut skip_keep_none = false;
