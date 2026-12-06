@@ -413,7 +413,7 @@ VKD3D_PROTON_WARNING=""
 VKD3D_PATCHED_DIR=""
 case "$GPU_VENDOR" in
   nvidia)
-    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache,dxr11,no_descriptor_heap}"
+    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache,no_descriptor_heap}"
     export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
     export VKD3D_FILTER_DEVICE_NAME="${VKD3D_FILTER_DEVICE_NAME:-NVIDIA}"
     export DXVK_FILTER_DEVICE_NAME="${DXVK_FILTER_DEVICE_NAME:-NVIDIA}"
@@ -439,7 +439,7 @@ case "$GPU_VENDOR" in
     ;;
   amd)
     export AMD_VULKAN_ICD="${AMD_VULKAN_ICD:-RADV}"
-    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache,dxr11,no_descriptor_heap}"
+    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache,no_descriptor_heap}"
     export VKD3D_FORCE_WAVE32="${VKD3D_FORCE_WAVE32:-1}"
 
     if [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" && -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
