@@ -11998,6 +11998,12 @@ impl HostList {
         self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
     }
 
+    /// For `crate::copyback`: whether `f` holds for a texture the list
+    /// moved into a write state since its reset, by resource.
+    pub(crate) fn wrote_any(&self, f: impl Fn(usize) -> bool) -> bool {
+        self.deferred().wrote.keys().any(|&k| f(k))
+    }
+
     /// For `crate::copyback`: records the list that runs behind the
     /// submission this list ends (`record` fills it) and returns it closed.
     /// As for the prelude, the list is not executing: a host list is
