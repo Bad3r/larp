@@ -19,6 +19,7 @@ REBUILD=0
 NO_TAIL=0
 PRINT_ENV=0
 NO_NETNS="${LARP_NO_NETNS:-0}"
+FSR4_FG="${LARP_FSR4_FG:-${FSR4_FG:-0}}"
 PROFILE="release"
 GAME_ARG=""
 PASS_ARGS=()
@@ -36,6 +37,9 @@ Options:
   --profile <name>         Binary profile: release (default), diag, or tracy
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
   --no-netns               Run in host network namespace instead of unshare --net
+  --fsr4-fg                Set up FSR 4 frame generation on AMD (also LARP_FSR4_FG=1): needs
+                           amdxcffx64.dll in $LARP_LINUX_DATA/fsr4/ or fsr/; sets FSR4_UPGRADE=1
+                           and DXIL_SPIRV_CONFIG=wmma_rdna3_workaround (FP8 emulated on RDNA3)
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
@@ -75,6 +79,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-netns)
       NO_NETNS=1
+      shift
+      ;;
+    --fsr4-fg)
+      FSR4_FG=1
       shift
       ;;
     --no-tail)
@@ -342,6 +350,9 @@ map_short_alias RT_COPY_SRV LARP_RT_COPY_SRV
 map_short_alias HEAP_FIRST_LANE LARP_HEAP_FIRST_LANE
 map_short_alias HEAP_NONUNIFORM LARP_HEAP_NONUNIFORM
 map_short_alias MESH_COUNTS LARP_MESH_COUNTS
+map_short_alias FSR_FG_PROXY LARP_FSR_FG_PROXY
+map_short_alias FSR_SWAPCHAIN_VERSION LARP_FSR_SWAPCHAIN_VERSION
+map_short_alias TRANSFER_STATS LARP_TRANSFER_STATS
 
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LOCAL_CACHE_DIR")}"
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LOCAL_DATA_DIR/data")}"
@@ -416,6 +427,19 @@ VKD3D_PROTON_USED="Proton's own"
 VKD3D_PROTON_WARNING=""
 RDNA2_NOTE=""
 VKD3D_PATCHED_DIR=""
+FSR4_FG_SHOWN=off
+case "${FSR4_FG,,}" in
+  1|on|yes|true) FSR4_FG_ON=1 ;;
+  ''|0|off|no|false) FSR4_FG_ON=0 ;;
+  *)
+    printf 'error: LARP_FSR4_FG must be 0 or 1, not "%s".\n' "$FSR4_FG" >&2
+    exit 1
+    ;;
+esac
+if [[ "$FSR4_FG_ON" -eq 1 && "$GPU_VENDOR" != amd ]]; then
+  printf 'warning: --fsr4-fg applies to AMD GPUs only; this is %s, so it is ignored.\n' "$GPU_VENDOR" >&2
+  FSR4_FG_SHOWN="off (not AMD)"
+fi
 case "$GPU_VENDOR" in
   nvidia)
     export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache,no_descriptor_heap}"
@@ -475,13 +499,34 @@ case "$GPU_VENDOR" in
       printf '%s\n' "$RDNA2_NOTE" >&2
     fi
 
-    if [[ "$PRINT_ENV" -eq 0 && -d "$SYS32" ]]; then
-      for fsr4_cand in "$LOCAL_DATA_DIR/fsr4/amdxcffx64.dll" "$LOCAL_DATA_DIR/fsr/amdxcffx64.dll"; do
-        if larp_is_pe64 "$fsr4_cand"; then
-          larp_install_if_changed "$fsr4_cand" "$SYS32/amdxcffx64.dll"
-          break
-        fi
-      done
+    FSR4_DLL=""
+    for fsr4_cand in "$LOCAL_DATA_DIR/fsr4/amdxcffx64.dll" "$LOCAL_DATA_DIR/fsr/amdxcffx64.dll"; do
+      if larp_is_pe64 "$fsr4_cand"; then
+        FSR4_DLL="$fsr4_cand"
+        break
+      fi
+    done
+    if [[ -n "$FSR4_DLL" && "$PRINT_ENV" -eq 0 && -d "$SYS32" ]]; then
+      larp_install_if_changed "$FSR4_DLL" "$SYS32/amdxcffx64.dll"
+    fi
+
+    # FSR 4 frame generation (--fsr4-fg). Proton's amdxc64.dll hands every FidelityFX
+    # request to amdxcffx64.dll only with FSR4_UPGRADE=1; without it frame generation stays
+    # on FSR 3.1. DXIL_SPIRV_CONFIG=wmma_rdna3_workaround has it report FP8 matrix work on
+    # RDNA3, which the shipped vkd3d-proton (built with extended emulation) runs in FP16.
+    # larp.exe hides the variable while the upscaler is made, so FSR 4's upscaler keeps
+    # its INT8 model.
+    if [[ "$FSR4_FG_ON" -eq 1 ]]; then
+      if [[ -z "$FSR4_DLL" ]]; then
+        printf 'error: --fsr4-fg needs a 64-bit amdxcffx64.dll (the FSR 4 driver DLL) in %s/fsr4/ or %s/fsr/.\n' "$LOCAL_DATA_DIR" "$LOCAL_DATA_DIR" >&2
+        exit 1
+      fi
+      export FSR4_UPGRADE=1
+      if [[ -n "${DXIL_SPIRV_CONFIG:-}" && "$DXIL_SPIRV_CONFIG" != "wmma_rdna3_workaround" ]]; then
+        printf 'warning: --fsr4-fg replaces DXIL_SPIRV_CONFIG=%s with wmma_rdna3_workaround.\n' "$DXIL_SPIRV_CONFIG" >&2
+      fi
+      export DXIL_SPIRV_CONFIG=wmma_rdna3_workaround
+      FSR4_FG_SHOWN=on
     fi
 
     if [[ -n "${LARP_FSR_PATH:-}" ]]; then
@@ -525,6 +570,7 @@ fi
 # Strip launcher-only and unrecognized LARP_* variables before invoking Wine / larp.exe.
 declare -A LARP_LAUNCHER_VARS=(
   [LARP_DLSS_SOURCE_DIR]=1
+  [LARP_FSR4_FG]=1
   [LARP_GAME_DIR]=1
   [LARP_GAME_EXE]=1
   [LARP_HOME]=1
@@ -601,7 +647,9 @@ declare -A LARP_RUNTIME_ALLOWLIST=(
   [LARP_FRAME_GENERATION]=1
   [LARP_FRAME_GENERATOR]=1
   [LARP_FRAME_RATE]=1
+  [LARP_FSR_FG_PROXY]=1
   [LARP_FSR_PATH]=1
+  [LARP_FSR_SWAPCHAIN_VERSION]=1
   [LARP_GPU_TIMING]=1
   [LARP_GUARD_HOT]=1
   [LARP_HAPTICS_GAIN_DB]=1
@@ -716,6 +764,7 @@ declare -A LARP_RUNTIME_ALLOWLIST=(
   [LARP_TRACY_FINE]=1
   [LARP_TRACY_WAIT]=1
   [LARP_TRAINER]=1
+  [LARP_TRANSFER_STATS]=1
   [LARP_UPSCALER]=1
   [LARP_UPSCALER_SCALE]=1
   [LARP_VEHICLE_AUTO_CENTER]=1
@@ -784,6 +833,9 @@ GLIBC_TUNABLES:               $GLIBC_TUNABLES
 DISABLE_LSFGVK:               $DISABLE_LSFGVK
 VKD3D_CONFIG:                 ${VKD3D_CONFIG:-}
 VKD3D_FORCE_WAVE32:           ${VKD3D_FORCE_WAVE32:-}
+FSR4_FG:                      $FSR4_FG_SHOWN
+FSR4_UPGRADE:                 ${FSR4_UPGRADE:-}
+DXIL_SPIRV_CONFIG:            ${DXIL_SPIRV_CONFIG:-}
 MESA_SHADER_CACHE_DIR:        $MESA_SHADER_CACHE_DIR
 MESA_SHADER_CACHE_MAX_SIZE:   $MESA_SHADER_CACHE_MAX_SIZE
 WINEDLLOVERRIDES:             ${WINEDLLOVERRIDES:-}
@@ -845,7 +897,7 @@ fi
   if [[ -n "${VKD3D_FORCE_WAVE32:-}" && "$VKD3D_PROTON_USED" != patched* ]]; then
     WAVE32_SHOWN="$VKD3D_FORCE_WAVE32 (no effect: vkd3d-proton is not the patched build)"
   fi
-  printf '[launcher] vkd3d-proton=%s vkd3d_force_wave32=%s\n' "$VKD3D_PROTON_USED" "$WAVE32_SHOWN"
+  printf '[launcher] vkd3d-proton=%s vkd3d_force_wave32=%s fsr4_fg=%s\n' "$VKD3D_PROTON_USED" "$WAVE32_SHOWN" "$FSR4_FG_SHOWN"
   if [[ -n "$VKD3D_PROTON_WARNING" ]]; then printf '[launcher] %s\n' "$VKD3D_PROTON_WARNING"; fi
   if [[ -n "$RDNA2_NOTE" ]]; then printf '[launcher] %s\n' "$RDNA2_NOTE"; fi
   printf '[launcher] vkd3d_config=%s winedlloverrides=%s glibc_tunables=%s disable_lsfgvk=%s\n' \
