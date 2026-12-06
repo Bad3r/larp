@@ -437,6 +437,12 @@ pub(super) fn phone_photos() -> Vec<usize> {
     kept().photos.iter().copied().collect()
 }
 
+/// Whether any phone-camera photo target is noted ([`note_photo_write`]):
+/// a submission's lists need be looked at only then.
+pub(super) fn any_phone_photo() -> bool {
+    !kept().photos.is_empty()
+}
+
 /// Called from `HostList::uses()` while `this` is live: if `this` is the
 /// phone-camera 960x536 linear RGBA8 render target, registers a `PhonePhoto`
 /// copy-back entry before the submission runs.
