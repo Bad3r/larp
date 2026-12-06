@@ -192,6 +192,7 @@ All `LARP_*` variables below are allowlisted in `linux/run.sh` (short aliases fr
 | `LARP_DUALSENSE_ICONS` | `auto` | PlayStation button prompts and controller picture: `auto` uses them only when a DualSense or DualShock 4 is connected when the title first loads them, `1` always, `0` never. A pad plugged in later takes effect at the next start. |
 | `LARP_DUALSENSE_ICONS_PATH` | `$LARP_LINUX_DATA/data/dualsense-icons` | Directory containing user-supplied `platform.ttpf` and/or `platform_ps5.input_icons.gfx`. When a converted `.gfx` override is active, `LARP_PROMPTS=auto` skips runtime Scaleform redrawing to avoid double-patching. |
 | `LARP_PHONE_PHOTO_BACK` | `1` | Set `0` to disable `960x536` linear RGBA8 phone-camera GPU->CPU readback. |
+| `LARP_RT_COPY_SRV` | `0` | Experimental: set `1` if ray tracing looks wrong on an AMD RDNA 2 (RX 6000) card under RADV. The pass that copies triangle positions within the ray tracing pool then reads them through a read-only view instead of the writable one. Not for other drivers: it binds one buffer as both views, which D3D12 does not allow. |
 
 ---
 
