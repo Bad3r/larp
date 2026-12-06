@@ -315,7 +315,7 @@ fn submit_cut(this: This, lists: &[This]) {
     // A submission that drew the phone camera's photo is waited for: the
     // title's CPU reads the photo target's memory as soon as the submission
     // returns, and the copy into it lands when the flight does.
-    let photo = first > 0 && {
+    let photo = first > 0 && crate::copyback::photo_pending() && {
         let runs: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
@@ -476,9 +476,11 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
-                        let runs: Vec<&crate::host::HostList> =
-                            order.iter().map(|&i| lists[i].host()).collect();
-                        let photo = crate::copyback::photo_written(&runs);
+                        let runs = || -> Vec<&crate::host::HostList> {
+                            order.iter().map(|&i| lists[i].host()).collect()
+                        };
+                        let photo =
+                            crate::copyback::photo_pending() && crate::copyback::photo_written(&runs());
                         if crate::host::late()
                             && !photo
                             && let Some(host) = crate::host::host()
@@ -492,7 +494,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             let _ = after;
                             let ran = match crate::host::host() {
                                 Some(host) => {
-                                    host.execute(&runs);
+                                    host.execute(&runs());
                                     true
                                 }
                                 None => false,
