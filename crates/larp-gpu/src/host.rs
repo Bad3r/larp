@@ -7519,6 +7519,10 @@ impl Host {
                 if let Err(e) = sent {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
+                crate::transfer_stats::internal_copy(
+                    local.iter().step_by(2).sum(),
+                    local.iter().skip(1).step_by(2).sum(),
+                );
                 keep_copy(number, (lease, list));
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
@@ -7550,6 +7554,10 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
+            crate::transfer_stats::internal_copy(
+                local.iter().step_by(2).sum(),
+                local.iter().skip(1).step_by(2).sum(),
+            );
             keep_copy(number, (lease, list));
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
