@@ -460,7 +460,7 @@ case "$GPU_VENDOR" in
       printf 'error: incomplete %s (need both 64-bit d3d12.dll and d3d12core.dll).\n' "$LOCAL_VKD3D_CUSTOM_DIR" >&2
       exit 1
     else
-      VKD3D_PROTON_WARNING="warning: no patched vkd3d-proton in $LOCAL_VKD3D_CUSTOM_DIR. On an AMD GPU, Proton's own build leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Build vkd3d-proton with the patches in patches/ and put its d3d12.dll and d3d12core.dll there (see docs/linux.md)."
+      VKD3D_PROTON_WARNING="warning: no patched vkd3d-proton in $LOCAL_VKD3D_CUSTOM_DIR. On an AMD GPU, Proton's own build leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Build vkd3d-proton with the patches in patches/ and put its d3d12.dll and d3d12core.dll there (see docs/linux/gpu.md)."
       printf '%s\n' "$VKD3D_PROTON_WARNING" >&2
     fi
 
