@@ -462,12 +462,14 @@ case "$GPU_VENDOR" in
     if [[ -e "$LOCAL_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LOCAL_DLSS_DIR")}"
       export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
+      # An empty value (set, but blank) leaves the scale and frame generation to the layer's menu:
+      # larp fixes a setting only when its variable parses, and a fixed one is locked in the menu.
+      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE-balanced}"
       export LARP_REFLEX="${LARP_REFLEX:-boost}"
       dlss_symlinks+=("$LOCAL_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LOCAL_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
-        export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
+        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION-2x}"
+        export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR-dlss}"
         dlss_symlinks+=("$LOCAL_DLSS_DIR/nvngx_dlssg.dll")
       fi
       if [[ -e "$LOCAL_DLSS_DIR/nvngx_dlssd.dll" ]]; then
@@ -540,7 +542,7 @@ case "$GPU_VENDOR" in
 
     if [[ -n "${LARP_FSR_PATH:-}" ]]; then
       export LARP_UPSCALER="${LARP_UPSCALER:-fsr}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
+      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE-balanced}"
     fi
     ;;
   *)
