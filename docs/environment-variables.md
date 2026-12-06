@@ -51,17 +51,16 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_RESOLUTION` | `<WxH>` | title default | Selects the output at startup. On retail build 1.0.2.1, `3440x1440` and `5120x1440` enable native ultrawide output. `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` take precedence, in that order. |
 | `LARP_DISPLAY_MODE` | `windowed`, `borderless`, `fullscreen` | `windowed` | Automatically enters Borderless or Exclusive Fullscreen at startup. |
 | `LARP_DISPLAY_REFRESH` | `<Hz>` (`24..500`) | desktop | Target refresh rate when `LARP_DISPLAY_MODE=fullscreen`. |
-| `LARP_RESOLUTION` | `<WxH>` (e.g. `2560x1440`) | preset default | Overrides output size (`v4+` supports `1440p`, `1080p`, `936p`, `720p` cleanly). |
 | `LARP_DARK_TITLE` | `auto`, `1`, `0` | `auto` | Applies Windows 10/11 dark title bar (`auto` follows system theme). |
 | `LARP_SKIP_INTRO` | `0`, `1` | `0` | Skips the intro movie at start (the 3840x2160, 450-frame first movie), straight to the menu. No later movie is skipped. |
 | `LARP_SKIP_BINK` | `0`, `1`, `all` | `0` | Skips Bink movies: `1` those that play once (logos, intros), `all` the looping ones too (menu backgrounds, which then stay dark). Movies looked up by `GetProcAddress` are not wrapped. |
 | `LARP_EXPOSURE` | `-2.0` .. `+2.0` | `0.0` | Live brightness offset in EV (also adjustable live in the `F10` menu). |
-| `LARP_UPSCALER` | `off`, `dlss`, `fsr` | `dlss` / `fsr` | Selects active upscaler (`0` off, `dlss`, or `fsr`). |
-| `LARP_UPSCALER_SCALE` | `quality`, `balanced`, `performance`, `ultra performance`, or `0.33..1.0` | `performance` | Sets internal render scale factor (both named presets and numeric ratios work). |
+| `LARP_UPSCALER` | `off`, `dlss`, `fsr`, `dittosr` (or `0`..`3`) | `dlss` / `fsr` | Selects the active upscaler. `dittosr` needs its `dittosr` folder beside `larp.exe` or `LARP_DITTOSR_PATH`. |
+| `LARP_UPSCALER_SCALE` | `native`, `ultra quality`, `quality`, `balanced`, `performance`, `ultra performance`, or `0.33..1.0` | `performance` | Sets internal render scale factor (both named presets and numeric ratios work). |
 | `LARP_SHARPENING` | `off` or `0.0..1.0` | `off` | Sets upscaler sharpening pass intensity. |
 | `LARP_REFLEX` | `off`, `on`, `boost` | `on` | Configures NVIDIA Reflex low-latency mode. |
 | `LARP_FRAME_GENERATION` | `off`, `2x`, `3x`, `4x` | `off` | Enables DLSS/FSR Frame Generation multiplier. |
-| `LARP_FRAME_GENERATOR` | `dlss`, `fsr` | `dlss` / `fsr` | Chooses frame generation backend when both DLL sets are present. |
+| `LARP_FRAME_GENERATOR` | `dlss`, `fsr`, `mvfg`, `ditto` (or `1`..`4`) | `dlss` / `fsr` | Chooses the frame generation backend. |
 | `LARP_HDR` | `0`, `1` | `0` | Enables native HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) when Windows HDR is on. |
 | `LARP_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode. |
 | `LARP_HDR_PAPER_WHITE` | `80..500` | `150` | SDR HUD / UI brightness in nits when `LARP_HDR=1`. |
