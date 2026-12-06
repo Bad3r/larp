@@ -1275,11 +1275,108 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
+/// Lock-free diagnostic state read by `Host::removal_context` without blocking
+/// on [`PRESENTING`].
+static DIAG_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static DIAG_GENERATOR: AtomicU64 = AtomicU64::new(0);
+static DIAG_SENT: AtomicU64 = AtomicU64::new(0);
+static DIAG_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static DIAG_RETIRING_LEN: AtomicU64 = AtomicU64::new(0);
+static DIAG_WAITING_LEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiagnosticSnapshot {
+    pub(crate) presenting_active: bool,
+    pub(crate) generator: u64,
+    pub(crate) sent: u64,
+    pub(crate) completed: u64,
+    pub(crate) retiring_len: u64,
+    pub(crate) waiting_len: u64,
+}
+
+pub(crate) fn diagnostic_snapshot() -> DiagnosticSnapshot {
+    DiagnosticSnapshot {
+        presenting_active: DIAG_ACTIVE.load(Relaxed) != 0,
+        generator: DIAG_GENERATOR.load(Relaxed),
+        sent: DIAG_SENT.load(Relaxed),
+        completed: DIAG_COMPLETED.load(Relaxed),
+        retiring_len: DIAG_RETIRING_LEN.load(Relaxed),
+        waiting_len: DIAG_WAITING_LEN.load(Relaxed),
+    }
+}
+
+pub(crate) fn format_diagnostic_snapshot(s: DiagnosticSnapshot) -> String {
+    let gen_name = match s.generator {
+        1 => "DLSS",
+        2 => "FSR",
+        3 => "MVFG",
+        4 => "DittoSR",
+        _ => "none",
+    };
+    format!(
+        "dlssfg(active={}, gen={gen_name}, sent={}, completed={}, retiring={}, waiting={})",
+        s.presenting_active, s.sent, s.completed, s.retiring_len, s.waiting_len
+    )
+}
+
+pub(crate) fn removal_note() -> String {
+    format_diagnostic_snapshot(diagnostic_snapshot())
+}
+
+fn clear_diag() {
+    DIAG_ACTIVE.store(0, Relaxed);
+    DIAG_GENERATOR.store(0, Relaxed);
+    DIAG_SENT.store(0, Relaxed);
+    DIAG_COMPLETED.store(0, Relaxed);
+    DIAG_RETIRING_LEN.store(0, Relaxed);
+    DIAG_WAITING_LEN.store(0, Relaxed);
+}
+
+fn prune_retiring(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, completed: u64) {
+    retiring.retain(|(value, _)| *value > completed);
+}
+
+fn finish_submission(
+    retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    sent: &mut u64,
+    own_sent: &mut u64,
+    run_ok: bool,
+    payload: impl FnOnce() -> Box<dyn std::any::Any + Send>,
+) -> bool {
+    if !run_ok {
+        return false;
+    }
+    *sent += 1;
+    *own_sent = *sent;
+    retiring.push((*sent, payload()));
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeDecision {
+    NoPresenting,
+    Ready,
+    DeviceRemoved,
+    StillInFlight,
+}
+
+fn decide_before_resize(has_presenting: bool, completed: u64, sent: u64, device_removed: bool) -> ResizeDecision {
+    if !has_presenting {
+        ResizeDecision::NoPresenting
+    } else if completed >= sent {
+        ResizeDecision::Ready
+    } else if device_removed {
+        ResizeDecision::DeviceRemoved
+    } else {
+        ResizeDecision::StillInFlight
+    }
+}
+
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-        Some(Presenting {
+        let p = Presenting {
             swap_chain: swap_chain.clone(),
             window,
             fence,
@@ -1297,7 +1394,9 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
-        })
+        };
+        p.sync_diag(Some(0));
+        Some(p)
     }
 
     /// With the card's time summed (`crate::cardzones::times`): every list
@@ -1314,20 +1413,22 @@ impl Presenting {
         }
     }
 
-    /// Records with `record` into a list of ours whose last run has
-    /// finished (a new one if none has), runs it on the graphics queue and
-    /// signals our fence behind it. False if there was no list or it did
-    /// not run. The card's time in the list goes under `name` up to where
-    /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
-    fn run(
-        &mut self,
-        host: &Host,
-        name: &'static str,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
-    ) -> bool {
+    fn sync_diag(&self, completed: Option<u64>) {
+        DIAG_ACTIVE.store(1, Relaxed);
+        DIAG_SENT.store(self.sent, Relaxed);
+        if let Some(c) = completed {
+            DIAG_COMPLETED.store(c, Relaxed);
+        }
+        DIAG_RETIRING_LEN.store(self.retiring.len() as u64, Relaxed);
+        DIAG_WAITING_LEN.store(self.waiting.len() as u64, Relaxed);
+    }
+
+    /// Acquires and resets a finished (or newly created) [`OwnList`] outside `host.submitted`.
+    fn acquire_list(&mut self, host: &Host) -> Option<usize> {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        prune_retiring(&mut self.retiring, finished);
+        self.sync_diag(Some(finished));
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
@@ -1355,33 +1456,54 @@ impl Presenting {
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "frame generation: no host list");
-                        return false;
+                        return None;
                     }
                 }
             }
         };
         let own = &mut self.lists[index];
-        // SAFETY: the list's last run has finished; `record` records into
-        // an open list; the list is closed before it runs.
-        let ran = unsafe {
-            (|| -> windows::core::Result<()> {
-                own.allocator.Reset()?;
-                own.list.Reset(&own.allocator, None)?;
-                own.zones.begin(&own.list, name);
-                record(&own.list, &own.zones);
-                own.zones.close(host, &own.list);
-                own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
-            })()
+        // SAFETY: the list's last run has finished.
+        let reset = unsafe { own.allocator.Reset().and_then(|()| own.list.Reset(&own.allocator, None)) };
+        match reset {
+            Ok(()) => Some(index),
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: a host list could not be reset");
+                None
+            }
+        }
+    }
+
+    /// Records with `record` into a list of ours whose last run has
+    /// finished (a new one if none has), runs it on the graphics queue and
+    /// signals our fence behind it. False if there was no list or it did
+    /// not run. The card's time in the list goes under `name` up to where
+    /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
+    fn run(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
+        let Some(index) = self.acquire_list(host) else {
+            return false;
+        };
+        let ran = {
+            let own = &mut self.lists[index];
+            own.zones.begin(&own.list, name);
+            record(&own.list, &own.zones);
+            own.zones.close(host, &own.list);
+            // SAFETY: an open list closed before submission.
+            unsafe { own.list.Close() }.and_then(|()| host.run_own(&own.list, &self.fence, self.sent + 1))
         };
         match ran {
             Ok(()) => {
                 self.sent += 1;
-                own.sent = self.sent;
+                self.lists[index].sent = self.sent;
+                self.sync_diag(None);
                 true
             }
             Err(e) => {
-                own.zones.not_sent();
+                self.lists[index].zones.not_sent();
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
                 false
             }
@@ -1391,6 +1513,7 @@ impl Presenting {
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
         self.retiring.push((self.sent, thing));
+        self.sync_diag(None);
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
@@ -1447,8 +1570,9 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
-        if let Some(panel) = panel {
-            // Until that list has run (or at once, if it did not).
+        if let Some(panel) = panel
+            && ran
+        {
             self.retire(Box::new(panel));
         }
         if ran {
@@ -1468,6 +1592,7 @@ impl Presenting {
     fn catch_up(&mut self, host: &Host) {
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
+        self.sync_diag(None);
         for (_, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
@@ -1482,11 +1607,15 @@ impl Presenting {
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
+    /// never signals), returning the last completed fence value observed.
+    fn wait(&self) -> u64 {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        loop {
+            // SAFETY: our fence.
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if completed >= self.sent || Instant::now() >= until {
+                return completed;
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -1764,7 +1893,7 @@ fn a_failed_evaluation_names_its_result() {
 
 /// A plane the title lays over its picture (a title texture's host copy)
 /// and the format it is read in.
-pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
+pub(crate) type Over<'a> = (&'a std::sync::Arc<crate::resource::HostTexture>, DXGI_FORMAT);
 
 /// `generator` goes off at the title's next present ([`switch`]) and stays
 /// off: what failed would fail again.
@@ -1967,9 +2096,10 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
-            p.wait();
+            let _ = p.wait();
             p.land();
         }
+        clear_diag();
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
@@ -1981,6 +2111,7 @@ fn switch(
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
+            p.sync_diag(None);
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
@@ -1997,7 +2128,10 @@ fn switch(
         }
     }
     GENERATED_EACH.store(wanted, Relaxed);
-    RUNNING.store(generator.index() as u32 + 1, Relaxed);
+    let gen_id = generator.index() as u32 + 1;
+    RUNNING.store(gen_id, Relaxed);
+    DIAG_GENERATOR.store(u64::from(gen_id), Relaxed);
+    DIAG_ACTIVE.store(1, Relaxed);
     tracing::info!(
         generated_each = wanted,
         "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
@@ -2016,7 +2150,7 @@ fn switch(
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
-    shown: &crate::resource::HostTexture,
+    shown: &std::sync::Arc<crate::resource::HostTexture>,
     over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
@@ -2128,61 +2262,123 @@ pub(crate) fn present(
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
-    let mut made = None;
-    // Why the generation failed, if it did.
-    let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, CARD_KEPT, |list, zones| {
+    // 1. Copy list: acquire/reset outside `host.submitted`, then read
+    // `shown`/`over` layouts, order behind active `COMPUTE` flights, copy into
+    // `pictures.kept` & `pictures.over`, and submit under `host.with_submitted`.
+    let Some(copy_index) = p.acquire_list(host) else {
+        give_up(generator, format_args!("a list of ours did not run"), || None);
+        return aside(p, failed);
+    };
+    let copy_ran = {
+        let mut keys = Vec::with_capacity(1 + over.len());
+        keys.push(Arc::as_ptr(shown) as usize);
+        for plane in over {
+            keys.push(Arc::as_ptr(plane.0) as usize);
+        }
+        let next_sent = p.sent + 1;
+        let fence = &p.fence;
+        let own = &mut p.lists[copy_index];
+        let copy_list = &own.list;
+        let copy_zones = &mut own.zones;
+        host.with_submitted(|submitted| -> windows::core::Result<()> {
+            host.order_present_behind_compute(&keys);
+            copy_zones.begin(copy_list, CARD_KEPT);
+            // SAFETY: an open list of ours; `host.submitted` is held so
+            // `shown` and `over` layouts are current; our pictures and over
+            // copies start and end in their rest states.
+            unsafe {
+                let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                for plane in over {
+                    let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                    read.extend(there);
+                    unread.extend(from);
+                }
+                crate::barriers::record_textures(copy_list, &read);
+                copy_list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                copy_list.CopyResource(&pictures.kept, &shown.texture);
+                for ((ours, _), plane) in pictures.over.iter().zip(over) {
+                    copy_list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    copy_list.CopyResource(ours, &plane.0.texture);
+                    copy_list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+                }
+                crate::barriers::record_textures(copy_list, &unread);
+                copy_list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+                copy_zones.close(host, copy_list);
+                copy_list.Close()?;
+            }
+            host.run_own_locked(submitted, copy_list, fence, next_sent)
+        })
+    };
+    let copy_ok = match copy_ran {
+        Ok(()) => true,
+        Err(e) => {
+            p.lists[copy_index].zones.not_sent();
+            tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+            false
+        }
+    };
+    let (sent, retiring, lists) = (&mut p.sent, &mut p.retiring, &mut p.lists);
+    if !finish_submission(retiring, sent, &mut lists[copy_index].sent, copy_ok, || {
+        let over_arcs: Vec<Arc<crate::resource::HostTexture>> = over.iter().map(|plane| plane.0.clone()).collect();
+        Box::new((shown.clone(), over_arcs, pictures.clone()))
+    }) {
+        p.sync_diag(None);
+        give_up(generator, format_args!("a list of ours did not run"), || None);
+        return aside(p, failed);
+    }
+    p.sync_diag(None);
+
+    // 2. Feature / Generate list: acquire/reset, run `make_feature` (if needed)
+    // and `evaluate`/`fsrfg`/`mvfg` outside `host.submitted`, then submit via
+    // `host.run_own`.
+    let Some(gen_index) = p.acquire_list(host) else {
+        give_up(generator, format_args!("a list of ours did not run"), || None);
+        return aside(p, failed);
+    };
+    let mut made: Option<Option<Arc<Feature>>> = None;
+    // Why the generation failed, if it did.
+    let mut failure: Option<String> = None;
+    let submitted_gen = {
+        let next_sent = p.sent + 1;
+        let fence = &p.fence;
+        let own = &mut p.lists[gen_index];
+        let gen_list = &own.list;
+        let gen_zones = &mut own.zones;
+        gen_zones.begin(gen_list, CARD_KEPT);
         if feature.is_none() {
-            made = Some(make_feature(list, wanted).map(Arc::new));
+            made = Some(make_feature(gen_list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
-        // SAFETY: an open list of ours; the title's textures, read where
-        // the layouts they have hold a copy's read or bracketed to where
-        // one does (`crate::barriers::bracket`); our pictures and copies in
-        // their states of rest, which they are left in.
-        unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                read.extend(there);
-                unread.extend(from);
-            }
-            crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
-            }
-            crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-            if let Some(feature) = &feature {
+        if let Some(feature) = &feature {
+            // SAFETY: an open list of ours; our pictures, input copies, and
+            // hudless copy start and end in their states of rest.
+            unsafe {
+                gen_list.ResourceBarrier(&[transition(
+                    &pictures.kept,
+                    PICTURE_REST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
-                list.ResourceBarrier(&to_write);
+                gen_list.ResourceBarrier(&to_write);
                 // The colour without the interface, read by the evaluation
                 // (ours, a copy's destination at rest).
                 if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
+                    gen_list.ResourceBarrier(&[transition(
+                        &hudless.texture,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
                 }
-                zones.mark(list, feature.made_for.generator.card_name());
+                gen_zones.mark(gen_list, feature.made_for.generator.card_name());
                 match &feature.of {
                     Of::Ngx(ngx) => {
                         let evaluation = Evaluation {
@@ -2194,10 +2390,10 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_ref().map(|h| &h.texture),
                         };
                         for index in 1..=each {
-                            let result = evaluate(list, &evaluation, index);
+                            let result = evaluate(gen_list, &evaluation, index);
                             if !succeeded(result) {
                                 failure = Some(evaluation_failure(result));
                                 break;
@@ -2209,7 +2405,7 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
+                        let bare = hudless.as_ref().map(|h| &h.texture).filter(|h| {
                             context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
                                 let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
@@ -2235,12 +2431,12 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_ref().map(|h| &h.texture),
                         };
-                        failure = context.generate(list, &frame).err();
+                        failure = context.generate(gen_list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
                             let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
+                            if let Err(why) = crate::mvfg::interface(gen_list, &pictures.kept, bare, generated, size, format) {
                                 static SAID: AtomicBool = AtomicBool::new(false);
                                 if !SAID.swap(true, Relaxed) {
                                     tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
@@ -2262,7 +2458,7 @@ pub(crate) fn present(
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        failure = context.generate(gen_list, &frame).err();
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2270,37 +2466,57 @@ pub(crate) fn present(
                     .iter()
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
-                list.ResourceBarrier(&to_show);
+                gen_list.ResourceBarrier(&to_show);
                 if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
+                    gen_list.ResourceBarrier(&[transition(
+                        &hudless.texture,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
                 }
+                gen_list.ResourceBarrier(&[transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    PICTURE_REST,
+                )]);
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            gen_zones.close(host, gen_list);
+            // SAFETY: open command list closed before submission.
+            Some(unsafe { gen_list.Close() }.and_then(|()| host.run_own(gen_list, fence, next_sent)))
+        } else {
+            gen_zones.not_sent();
+            // `make_feature` failed: keep the reset list closed without running it.
+            // SAFETY: open command list.
+            let _ = unsafe { gen_list.Close() };
+            None
         }
-    });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
-    match made {
-        Some(Some(new)) => {
-            if let Some(old) = p.feature.replace(new) {
+    };
+    match submitted_gen {
+        Some(Ok(())) => {
+            let (sent, retiring, lists) = (&mut p.sent, &mut p.retiring, &mut p.lists);
+            finish_submission(retiring, sent, &mut lists[gen_index].sent, true, || {
+                Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone()))
+            });
+            if let Some(Some(new)) = made
+                && let Some(old) = p.feature.replace(new)
+            {
                 p.retire(Box::new(old));
             }
+            p.sync_diag(None);
         }
-        Some(None) => p.refused = Some(wanted),
-        None => {}
-    }
-    if !ran {
-        // Nothing of ours ran: the caller's copy shows the frame.
-        give_up(
-            generator,
-            format_args!("a list of ours did not run"),
-            || None,
-        );
-        return aside(p, failed);
+        Some(Err(e)) => {
+            p.lists[gen_index].zones.not_sent();
+            tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+            p.sync_diag(None);
+            give_up(generator, format_args!("a list of ours did not run"), || None);
+            return aside(p, failed);
+        }
+        None => {
+            // `make_feature` returned `None`; `gen_list` did not run, so do not
+            // retire `hudless` or increment `p.sent`.
+            p.refused = Some(wanted);
+            p.sync_diag(None);
+        }
     }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
@@ -2348,22 +2564,44 @@ pub(crate) fn present(
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
     p.waiting.push_back((now + step * each, Shown::Kept));
+    p.sync_diag(None);
     drop(presenting);
     WAITING.notify_one();
     true
 }
 
-/// The swap chain's buffers are about to be made again: nothing of ours
-/// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// The swap chain's buffers are about to be made again: wait for all lists
+/// of ours to finish before clearing `waiting` or reporting ready to resize.
+/// Returns `false` if lists remain in flight and the device is still healthy.
+pub(crate) fn before_resize(host: &Host) -> bool {
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
-    p.anchor = None;
-    p.anew = true;
-    p.earlier = None;
-    p.wait();
+    let Some(p) = presenting.as_mut() else {
+        return decide_before_resize(false, 0, 0, false) != ResizeDecision::StillInFlight;
+    };
+    let completed = p.wait();
+    // SAFETY: plain device query.
+    let device_removed = unsafe { host.device.GetDeviceRemovedReason() }.is_err();
+    match decide_before_resize(true, completed, p.sent, device_removed) {
+        ResizeDecision::NoPresenting | ResizeDecision::Ready | ResizeDecision::DeviceRemoved => {
+            DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+            p.waiting.clear();
+            p.anchor = None;
+            p.anew = true;
+            p.earlier = None;
+            prune_retiring(&mut p.retiring, completed);
+            p.sync_diag(Some(completed));
+            true
+        }
+        ResizeDecision::StillInFlight => {
+            p.sync_diag(Some(completed));
+            tracing::warn!(
+                completed,
+                sent = p.sent,
+                "frame generation: resize deferred because own command lists are still in flight"
+            );
+            false
+        }
+    }
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -2411,7 +2649,9 @@ fn pacer() {
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let completed = unsafe { p.fence.GetCompletedValue() };
+            p.sync_diag(Some(completed));
+            let made = completed >= value;
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
@@ -2441,6 +2681,7 @@ fn pacer() {
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
+                        p.sync_diag(None);
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         p.show(host, shown);
                     }
@@ -2753,5 +2994,218 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retiring_retains_on_run_ok_until_fence_completes_and_drops_on_failure() {
+        let mut retiring = Vec::new();
+        let mut sent = 0u64;
+        let mut own_sent = 0u64;
+
+        let shown = Arc::new(());
+        let over = vec![Arc::new(()), Arc::new(())];
+        let hudless = Arc::new(());
+
+        // Failed submission: does not advance sent or retain clones.
+        assert!(!finish_submission(
+            &mut retiring,
+            &mut sent,
+            &mut own_sent,
+            false,
+            || Box::new((shown.clone(), over.clone(), hudless.clone())),
+        ));
+        assert_eq!(sent, 0);
+        assert_eq!(own_sent, 0);
+        assert!(retiring.is_empty());
+        assert_eq!(Arc::strong_count(&shown), 1);
+        assert_eq!(Arc::strong_count(&over[0]), 1);
+        assert_eq!(Arc::strong_count(&hudless), 1);
+
+        // Successful Copy submission: advances sent=1 and retains clones.
+        assert!(finish_submission(
+            &mut retiring,
+            &mut sent,
+            &mut own_sent,
+            true,
+            || Box::new((shown.clone(), over.clone())),
+        ));
+        assert_eq!(sent, 1);
+        assert_eq!(own_sent, 1);
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(Arc::strong_count(&shown), 2);
+        assert_eq!(Arc::strong_count(&over[0]), 2);
+
+        // Successful Generate submission: advances sent=2 and retains hudless.
+        let mut gen_sent = 0u64;
+        assert!(finish_submission(
+            &mut retiring,
+            &mut sent,
+            &mut gen_sent,
+            true,
+            || Box::new(hudless.clone()),
+        ));
+        assert_eq!(sent, 2);
+        assert_eq!(gen_sent, 2);
+        assert_eq!(retiring.len(), 2);
+        assert_eq!(Arc::strong_count(&hudless), 2);
+
+        // Before fence 1 completes, everything stays alive.
+        prune_retiring(&mut retiring, 0);
+        assert_eq!(retiring.len(), 2);
+        assert_eq!(Arc::strong_count(&shown), 2);
+        assert_eq!(Arc::strong_count(&hudless), 2);
+
+        // Once fence 1 completes, Copy submission's clones drop while Generate's stay.
+        prune_retiring(&mut retiring, 1);
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(Arc::strong_count(&shown), 1);
+        assert_eq!(Arc::strong_count(&over[0]), 1);
+        assert_eq!(Arc::strong_count(&hudless), 2);
+
+        // Once fence 2 completes, Generate submission's hudless token drops.
+        prune_retiring(&mut retiring, 2);
+        assert!(retiring.is_empty());
+        assert_eq!(Arc::strong_count(&hudless), 1);
+    }
+
+    #[test]
+    fn before_resize_decision_covers_none_ready_healthy_and_removed() {
+        assert_eq!(decide_before_resize(false, 0, 0, false), ResizeDecision::NoPresenting);
+        assert_eq!(decide_before_resize(true, 5, 5, false), ResizeDecision::Ready);
+        assert_eq!(decide_before_resize(true, 6, 5, false), ResizeDecision::Ready);
+        assert_eq!(decide_before_resize(true, 4, 5, false), ResizeDecision::StillInFlight);
+        assert_eq!(decide_before_resize(true, 4, 5, true), ResizeDecision::DeviceRemoved);
+    }
+
+    #[test]
+    fn diagnostic_snapshot_formats_expected_fields() {
+        let off = format_diagnostic_snapshot(DiagnosticSnapshot {
+            presenting_active: false,
+            generator: 0,
+            sent: 0,
+            completed: 0,
+            retiring_len: 0,
+            waiting_len: 0,
+        });
+        assert_eq!(off, "dlssfg(active=false, gen=none, sent=0, completed=0, retiring=0, waiting=0)");
+
+        let on = format_diagnostic_snapshot(DiagnosticSnapshot {
+            presenting_active: true,
+            generator: 1,
+            sent: 42,
+            completed: 40,
+            retiring_len: 2,
+            waiting_len: 1,
+        });
+        assert_eq!(on, "dlssfg(active=true, gen=DLSS, sent=42, completed=40, retiring=2, waiting=1)");
+    }
+
+    #[test]
+    fn copy_succeeds_then_generate_skips_or_fails_and_resize_retries_cleanly() {
+        let mut retiring = Vec::new();
+        let mut sent = 0u64;
+        let mut list_sent = [0u64; 2];
+
+        let shown = Arc::new(());
+        let over = vec![Arc::new(())];
+        let pictures = Arc::new(());
+        let hudless = Arc::new(());
+
+        // Copy list succeeds -> advances sent=1, marks list 0 sent=1, retains shown/over/pictures.
+        assert!(finish_submission(
+            &mut retiring,
+            &mut sent,
+            &mut list_sent[0],
+            true,
+            || Box::new((shown.clone(), over.clone(), pictures.clone())),
+        ));
+        assert_eq!(sent, 1);
+        assert_eq!(list_sent[0], 1);
+
+        // OwnList slot 0 is NOT reusable while completed=0 < list_sent[0]=1; slot 1 (sent=0) IS.
+        let completed = 0u64;
+        assert_eq!(list_sent.iter().position(|&s| s <= completed), Some(1));
+
+        // Generate list skipped (make_feature failed) or failed -> run_ok=false:
+        // does not increment sent or retain hudless, so hudless drops immediately.
+        assert!(!finish_submission(
+            &mut retiring,
+            &mut sent,
+            &mut list_sent[1],
+            false,
+            || Box::new((pictures.clone(), hudless.clone())),
+        ));
+        assert_eq!(sent, 1);
+        assert_eq!(list_sent[1], 0);
+        assert_eq!(Arc::strong_count(&hudless), 1);
+        assert_eq!(Arc::strong_count(&shown), 2);
+        assert_eq!(Arc::strong_count(&over[0]), 2);
+        assert_eq!(Arc::strong_count(&pictures), 2);
+
+        // Resize requested while Copy list (sent=1) is still in flight on a healthy device:
+        // must defer (`StillInFlight`) so resize retries on the next present.
+        assert_eq!(
+            decide_before_resize(true, 0, sent, false),
+            ResizeDecision::StillInFlight
+        );
+
+        // Next present: fence completes to 1 -> resize is `Ready`, OwnList 0 is recyclable,
+        // and `prune_retiring` drops Copy list's retained objects.
+        assert_eq!(decide_before_resize(true, 1, sent, false), ResizeDecision::Ready);
+        assert_eq!(list_sent.iter().position(|&s| s <= 1), Some(0));
+        prune_retiring(&mut retiring, 1);
+        assert!(retiring.is_empty());
+        assert_eq!(Arc::strong_count(&shown), 1);
+        assert_eq!(Arc::strong_count(&over[0]), 1);
+        assert_eq!(Arc::strong_count(&pictures), 1);
+    }
+
+    #[test]
+    fn removal_note_and_host_removal_context_do_not_block_while_presenting_is_locked() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let entered_w = entered.clone();
+        let release_w = release.clone();
+
+        let holder = std::thread::spawn(move || {
+            let _guard = held(&PRESENTING);
+            DIAG_ACTIVE.store(1, Relaxed);
+            DIAG_GENERATOR.store(1, Relaxed);
+            DIAG_SENT.store(77, Relaxed);
+            DIAG_COMPLETED.store(75, Relaxed);
+            DIAG_RETIRING_LEN.store(3, Relaxed);
+            DIAG_WAITING_LEN.store(1, Relaxed);
+            entered_w.store(true, std::sync::atomic::Ordering::Release);
+            while !release_w.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            clear_diag();
+        });
+
+        while !entered.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        // Read diagnostic snapshot and full Host::removal_context while `PRESENTING` is held.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let note = removal_note();
+            let ctx = crate::host::removal_context();
+            let _ = done_tx.send((note, ctx));
+        });
+
+        let (note, ctx) = done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("lock-free removal_note and removal_context must not block on PRESENTING");
+        assert_eq!(note, "dlssfg(active=true, gen=DLSS, sent=77, completed=75, retiring=3, waiting=1)");
+        assert!(ctx.contains(&note), "removal_context should contain snapshot `{note}`: {ctx}");
+
+        release.store(true, std::sync::atomic::Ordering::Release);
+        holder.join().expect("holder thread finished cleanly");
     }
 }
