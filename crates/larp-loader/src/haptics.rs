@@ -38,7 +38,8 @@
 //! - `LARP_SPEAKER=0`: leave the speaker sounds on the TV (default on). The
 //!   speaker path is only installed when a DualSense is on USB at launch;
 //!   without one the sounds stay on the TV. A pad removed mid-session leaves
-//!   them silent until it returns.
+//!   them silent until it returns. `LARP_SPEAKER=1` installs it without a
+//!   pad at launch, for a DualSense plugged in later.
 //! - `LARP_SPEAKER_GAIN_DB`: speaker gain in dB on top of the title's mix
 //!   (default `10.0`).
 //! - `LARP_SPEAKER_SCANNER=1`: also play the cop scanner on the speaker.
@@ -504,8 +505,10 @@ pub unsafe fn install(hash_known: bool, base: usize, size: usize) {
         // installed, route-6 voices reach only `Pad`, which only the
         // DualSense's USB endpoint drains: without that pad at launch, the
         // sounds stay on the TV.
-        let speaker_wanted = sony_pad::env_var("SPEAKER").is_none_or(|v| v.trim() != "0");
-        let pad_on_usb = speaker_wanted && sony_pad::dualsense_on_usb();
+        let setting = sony_pad::env_var("SPEAKER");
+        let speaker_wanted = setting.as_deref().is_none_or(|v| v.trim() != "0");
+        let forced = setting.as_deref().is_some_and(|v| v.trim() == "1");
+        let pad_on_usb = speaker_wanted && (forced || sony_pad::dualsense_on_usb());
         if speaker_wanted && !pad_on_usb {
             tracing::info!("haptics: no DualSense on USB at launch; the controller-speaker sounds stay on the TV");
         }
@@ -549,7 +552,7 @@ pub fn ask_speaker_gain(db: Option<f32>) {
 /// while it is.
 pub fn speaker_status() -> String {
     if !SPEAKER_ON.load(Ordering::Relaxed) {
-        "the controller's speaker is not played on: it needs a DualSense on USB when the title starts, and LARP_SPEAKER=0 turns it off".to_owned()
+        "the controller's speaker is not played on: it needs a DualSense on USB when the title starts (LARP_SPEAKER=1 does not wait for one), and LARP_SPEAKER=0 turns it off".to_owned()
     } else if !sony_pad::haptics_active() {
         "the controller's speaker sounds are silent: the DualSense's USB audio is not playing (unplugged, on Bluetooth, or a DualShock 4 in use)".to_owned()
     } else {
