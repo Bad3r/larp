@@ -238,10 +238,6 @@ elif ! larp_has_native_d3dcompiler; then
   printf 'warning: native d3dcompiler_47.dll is not installed in %s; host ray tracing will stay disabled until %s/setup.sh runs.\n' "$SYS32" "$SCRIPT_DIR" >&2
 fi
 
-if [[ -n "${LARP_RESOLUTION:-}" ]]; then
-  printf 'warning: LARP_RESOLUTION=%s is set; Xbox Series X builds allocate a fixed 64 MiB 4K backbuffer arena and can assert on lower resolutions.\n' "$LARP_RESOLUTION" >&2
-fi
-
 GPU_VENDOR="$(larp_detect_gpu)"
 CPUS="$(nproc 2>/dev/null || echo 8)"
 PRELOAD_DEFAULT="$(( (CPUS * 3) / 4 ))"
