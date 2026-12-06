@@ -1117,8 +1117,9 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let (bytes, shaders_bytes, containers_complete) = super::created::container_bytes_checked();
-        let mut stored = super::created::ListedShaders::new(&bytes);
+        let bytes = super::created::container_bytes().unwrap_or_default();
+        let shaders_bytes = bytes.len() as u64;
+        let (mut stored, containers_complete) = super::created::ListedShaders::new_checked(&bytes);
         let (with_variant, quads_complete) = super::created::quads_checked();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         let (list_bytes, list_complete) = super::created::visit_list_checked(|listed| {

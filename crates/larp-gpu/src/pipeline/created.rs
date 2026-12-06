@@ -483,22 +483,8 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     whole as u64
 }
 
-pub(crate) fn container_bytes_checked() -> (Vec<u8>, u64, bool) {
-    let Some(dir) = super::blobs::dir() else {
-        return (Vec::new(), 0, false);
-    };
-    container_bytes_checked_at(dir)
-}
-
-fn container_bytes_checked_at(dir: &Path) -> (Vec<u8>, u64, bool) {
-    let Ok(bytes) = std::fs::read(dir.join(SHADERS_FILE)) else {
-        return (Vec::new(), 0, false);
-    };
-    let len = bytes.len() as u64;
-    let mut count = 0usize;
-    let whole = visit_shaders(&bytes, |_, _| count += 1);
-    let complete = count > 0 && whole == len;
-    (bytes, len, complete)
+pub(crate) fn container_bytes() -> Option<Vec<u8>> {
+    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok())
 }
 
 /// The listed thread owns this index. Many recipes name the same shader: a
@@ -506,12 +492,20 @@ fn container_bytes_checked_at(dir: &Path) -> (Vec<u8>, u64, bool) {
 pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
 
 impl<'a> ListedShaders<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+    /// Indexes every complete shader container in `bytes` and returns whether
+    /// `bytes` was non-empty and parsed whole to EOF.
+    pub(crate) fn new_checked(bytes: &'a [u8]) -> (Self, bool) {
         let mut entries = HashMap::new();
-        visit_shaders(bytes, |full, container| {
+        let whole = visit_shaders(bytes, |full, container| {
             entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
         });
-        Self(entries)
+        let complete = !entries.is_empty() && whole == bytes.len() as u64;
+        (Self(entries), complete)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self::new_checked(bytes).0
     }
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
@@ -944,7 +938,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         assert!(!visit_list_checked_at(&dir, |_| {}).1);
-        assert!(!container_bytes_checked_at(&dir).2);
+        assert!(!ListedShaders::new_checked(&[]).1);
         assert!(quads_checked_at(&dir).1, "absent quad file is valid before first quad draw");
 
         // Corrupt (non-UTF-8) quad-pipelines.txt must fail completeness.
@@ -981,11 +975,13 @@ mod tests {
         sbytes.extend_from_slice(&(blob.len() as u32).to_le_bytes());
         sbytes.extend_from_slice(blob);
         std::fs::write(dir.join(SHADERS_FILE), &sbytes).unwrap();
-        assert!(container_bytes_checked_at(&dir).2);
+        let disk_sbytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        assert!(ListedShaders::new_checked(&disk_sbytes).1);
 
         sbytes.extend_from_slice(&[99, 0, 0, 0, 1]);
         std::fs::write(dir.join(SHADERS_FILE), &sbytes).unwrap();
-        assert!(!container_bytes_checked_at(&dir).2);
+        let disk_truncated = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        assert!(!ListedShaders::new_checked(&disk_truncated).1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
