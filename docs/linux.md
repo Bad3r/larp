@@ -160,10 +160,12 @@ Once configured, you can start the game simply with:
 - [linux/vkd3d-proton/](../linux/vkd3d-proton) ships a prebuilt 64-bit `d3d12.dll` and `d3d12core.dll`, which `linux/run.sh` installs into the prefix on AMD. They are [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) at commit `71cae091b065` (its `subprojects/dxil-spirv` at `b540c8a2484e`) with the two patches under [patches/](../patches), taken from larp-linux; vkd3d-proton is under the LGPL 2.1 ([linux/vkd3d-proton/LICENSE](../linux/vkd3d-proton/LICENSE)):
   - [patches/vkd3d-proton-wave32.patch](../patches/vkd3d-proton-wave32.patch): honors `VKD3D_FORCE_WAVE32=1` by capping `WaveLaneCountMax` to `32` so compute shaders stay active.
   - [patches/dxil-spirv-typed-uav-coherence.patch](../patches/dxil-spirv-typed-uav-coherence.patch): preserves typed UAV coherence across workgroup barriers to avoid skinning/face-network artifacts.
+- The shipped DLLs are built with `-Denable_extended_emulation=true`. Without it, vkd3d-proton turns off WMMA on cards without FP8 matrix support (RDNA 3), and FSR 4 frame generation draws black frames (`Missing sufficient features to expose WMMA.`). With it, and with `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround` (set by `--fsr4-fg`), RDNA 3 runs FSR 4 frame generation's FP8 shaders emulated in FP16.
 - To use a build of your own instead, check out that commit with its submodules, apply `patches/vkd3d-proton-wave32.patch` at the top and `patches/dxil-spirv-typed-uav-coherence.patch` in `subprojects/dxil-spirv`, then build:
 
   ```bash
   meson setup --cross-file build-win64.txt --buildtype release --strip \
+    -Denable_extended_emulation=true \
     --prefix "$PWD/inst" --bindir x64 --libdir x64 build-x64
   ninja -C build-x64 install
   ```
