@@ -61,9 +61,11 @@ mod tests;
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps compiled pipelines and the lists of the title's creations in
-/// `dir` from now on.
-pub fn use_pipeline_cache(dir: PathBuf) {
+/// `dir` from now on; `build` identifies the executable.
+pub fn use_pipeline_cache(dir: PathBuf, build: &str) {
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
     let _ = DIR.set(dir);
+    super::cache_gc::init(build);
 }
 
 /// The folder they are kept in, if any.
@@ -205,12 +207,19 @@ fn store() -> Option<&'static Store> {
         };
         let store = Store::new(dir, scope, retained_cap_now());
         if let Some(entries) = &store.entries {
+            super::cache_gc::acquire_entries_lease(dir, entries);
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
         store
     }))
+}
+
+/// Whether the writer still has an entry with this name: the sweep keeps
+/// it even if it is not on disk yet.
+pub(crate) fn queued(name: &str) -> bool {
+    store().is_some_and(|s| s.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name))
 }
 
 /// Whether compiled pipelines are kept on disk and loaded from there
@@ -293,20 +302,28 @@ fn vkd3d_host() -> Option<&'static str> {
 }
 
 /// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so.
-pub(crate) fn save_created() {
-    match super::created::save() {
-        Some(Ok((new, listed))) if new > 0 => {
-            tracing::debug!(new, listed, "pipeline creations: listed for the next start")
+/// (`super::created::save`), and says so. Returns `true` when nothing was
+/// pending or the save succeeded durably.
+pub(crate) fn save_created() -> bool {
+    let saved = match super::created::save() {
+        Some(Ok((new, listed))) => {
+            if new > 0 {
+                tracing::debug!(new, listed, "pipeline creations: listed for the next start");
+            }
+            true
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
-        _ => {}
-    }
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved");
+            false
+        }
+        None => true,
+    };
     match super::manifest::flush() {
         Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
+    saved
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -438,9 +455,16 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
 /// digits).
-fn path_of(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn path_of(dir: &Path, name: &str) -> PathBuf {
     let split = name.len().min(2);
     dir.join(&name[..split]).join(&name[split..])
+}
+
+/// A unique temporary file beside `path`, so concurrent writers never contend
+/// on the same temporary name.
+pub(crate) fn temp_path_of(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    path.with_extension(format!("{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Relaxed)))
 }
 
 /// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
@@ -683,6 +707,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    super::cache_gc::note(name);
     pipeline_in(store(), name, kind, create, cached_blob)
 }
 
@@ -806,6 +831,15 @@ enum Job {
     Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    /// Persists creations after world render phases finish and publishes the
+    /// world-reached marker only if the save succeeds.
+    WorldReached,
+}
+
+/// Queues a background save of creations and, on success, publishes the
+/// world-reached marker for `super::cache_gc`. Never blocks the title thread.
+pub(crate) fn mark_world_reached() {
+    let _ = send(Job::WorldReached);
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs;
@@ -870,8 +904,13 @@ fn send(job: Job) -> bool {
                         forget(&pending, &name, &blob);
                     }
                     Job::Created => {
-                        save_created();
+                        let _ = save_created();
                         say("a save of the list");
+                    }
+                    Job::WorldReached => {
+                        if save_created() {
+                            super::created::mark_world_reached();
+                        }
                     }
                 }
             }
@@ -898,7 +937,7 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let tmp = temp_path_of(&path);
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
@@ -951,6 +990,8 @@ pub(crate) fn end() {
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    super::cache_gc::touch_active_last_used();
+    crate::shader_cache::touch_last_used();
     say("the end");
 }
 
