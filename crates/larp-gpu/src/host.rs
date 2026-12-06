@@ -1313,9 +1313,22 @@ pub(crate) fn d3d12_gbv_on() -> bool {
 
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
-fn notes_on() -> bool {
+pub(crate) fn notes_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+}
+
+/// Seconds on the performance counter: the clock vkd3d-proton's fault
+/// report stamps its binds and unbinds with (`T:`), so a noted object's
+/// lines line up with the report's entries.
+fn card_clock_seconds() -> f64 {
+    let (mut count, mut frequency) = (0i64, 0i64);
+    // SAFETY: valid out pointers.
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count);
+        windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency);
+    }
+    count as f64 / frequency.max(1) as f64
 }
 
 /// `LARP_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
@@ -1329,8 +1342,16 @@ pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64
     }
     // SAFETY: a plain query of a buffer.
     let at = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(what, size, at = format_args!("{at:#x}"), "noted host objects: a buffer made");
-    Gone::attach(buffer, what, format!("size={size} at={at:#x}"));
+    let object = windows::core::Interface::as_raw(buffer) as usize;
+    tracing::debug!(
+        what,
+        size,
+        at = format_args!("{at:#x}"),
+        object = format_args!("{object:#x}"),
+        t = format_args!("{:.6}", card_clock_seconds()),
+        "noted host objects: a buffer made"
+    );
+    Gone::attach(buffer, what, format!("size={size} at={at:#x} object={object:#x}"));
 }
 
 /// `LARP_NOTE_BUFFERS=1`: as [`note_buffer`], for a host texture of 1 MiB
@@ -1351,11 +1372,159 @@ pub(crate) fn note_texture(what: &'static str, texture: &ID3D12Resource) {
         return;
     }
     let shape = format!(
-        "size={size} {}x{}x{} levels={} format={} flags={:#x}",
-        desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.Format.0, desc.Flags.0
+        "size={size} {}x{}x{} levels={} format={} flags={:#x} object={:#x}",
+        desc.Width,
+        desc.Height,
+        desc.DepthOrArraySize,
+        desc.MipLevels,
+        desc.Format.0,
+        desc.Flags.0,
+        windows::core::Interface::as_raw(texture) as usize
     );
-    tracing::debug!(what, "noted host objects: a texture made, {shape}");
-    Gone::attach(texture, what, shape);
+    tracing::debug!(what, t = format_args!("{:.6}", card_clock_seconds()), "noted host objects: a texture made, {shape}");
+    if !Gone::attach(texture, what, shape) {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    LIVES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(texture.as_raw() as usize, Life::default());
+}
+
+/// Diagnostics (`LARP_NOTE_BUFFERS=1`): what is learned of a noted host
+/// texture over its life, said with its end ([`life_ended`]): a card
+/// fault's report names destroyed textures that a program read long after
+/// their end, and these say who let go of them and what still named them.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct Life {
+    released: Option<Released>,
+    /// Descriptor writes of it (`crate::shows::wrote`), and their kinds.
+    shown: u64,
+    by: Vec<&'static str>,
+}
+
+/// The title released the object whose host copy a [`Life`] is.
+#[cfg(feature = "diagnostics")]
+struct Released {
+    /// Seconds ([`card_clock_seconds`]) and frame.
+    at: f64,
+    frame: u64,
+    /// Submissions started and finished then.
+    started: u64,
+    finished: u64,
+    /// References to the texture beside its host copy's own (the view heap's
+    /// slots, a twin's), and other holders of the host copy (lists not yet
+    /// reset, staged views, frame generation's holds).
+    references: u32,
+    holders: usize,
+}
+
+/// By the texture's address, from its "made" line to its "one gone" line.
+#[cfg(feature = "diagnostics")]
+static LIVES: Mutex<Option<FastMap<usize, Life>>> = Mutex::new(None);
+
+/// Diagnostics (`LARP_NOTE_BUFFERS=1`): the title released the object whose
+/// host copy is `texture`, the copy now held by `holders` others beside the
+/// object's own hold.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_title_release(texture: &ID3D12Resource, holders: usize) {
+    if !notes_on() {
+        return;
+    }
+    let raw = texture.as_raw() as usize;
+    let references = references(texture).saturating_sub(1);
+    let released = Released {
+        at: card_clock_seconds(),
+        frame: crate::frame::current(),
+        started: started(),
+        finished: finished(),
+        references,
+        holders,
+    };
+    let mut lives = LIVES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(life) = lives.as_mut().and_then(|m| m.get_mut(&raw)) {
+        life.released = Some(released);
+    }
+}
+
+/// Diagnostics (`LARP_NOTE_BUFFERS=1`, from `crate::shows::wrote`): a
+/// descriptor was written `by` as a view of `object`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_shown(object: usize, by: &'static str) {
+    if !notes_on() {
+        return;
+    }
+    let mut lives = LIVES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(life) = lives.as_mut().and_then(|m| m.get_mut(&object)) {
+        life.shown += 1;
+        if !life.by.contains(&by) {
+            life.by.push(by);
+        }
+    }
+}
+
+/// Diagnostics: the end of noted texture `object`, as parts of its "one
+/// gone" line: what [`LIVES`] has of it, the submissions now, and for a
+/// texture the title made (`what`) the frames that let go of its last
+/// reference.
+#[cfg(feature = "diagnostics")]
+fn life_ended(object: usize, what: &str) -> String {
+    let life = LIVES.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&object));
+    let Some(life) = life else { return String::new() };
+    let released = match life.released {
+        Some(r) => format!(
+            "; the title released it {:.3} s before, in frame {} (submissions started {}, finished {} then; {} other \
+             references to it, {} other holders of its host copy)",
+            card_clock_seconds() - r.at,
+            r.frame,
+            r.started,
+            r.finished,
+            r.references,
+            r.holders
+        ),
+        None => "; no title release recorded for this host texture".to_owned(),
+    };
+    let shown = if life.shown == 0 {
+        "; no descriptor writes recorded by shows".to_owned()
+    } else {
+        format!("; {} descriptor writes recorded by shows ({})", life.shown, life.by.join(", "))
+    };
+    let stack = if what.starts_with("texture") { format!("; let go from {}", stack_text()) } else { String::new() };
+    format!(
+        "{released}{shown}; now submissions started {}, finished {}, frame {}{stack}",
+        started(),
+        finished(),
+        crate::frame::current()
+    )
+}
+
+/// Diagnostics: the calling thread's frames, nearest first, each as its
+/// module's file name and the offset in it (`larp.exe+0x...`, for
+/// `llvm-symbolizer` with the build's PDB).
+#[cfg(feature = "diagnostics")]
+fn stack_text() -> String {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    let mut frames = [std::ptr::null_mut(); 32];
+    // SAFETY: room for the frames asked for.
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let frame = |&f: &*mut std::ffi::c_void| {
+        let at = f as usize;
+        let module = crate::writers::module_of(at);
+        if module == 0 {
+            return format!("{at:#x}");
+        }
+        let mut name = [0u16; 260];
+        // SAFETY: a loaded module's handle and a buffer of the given length.
+        let len = unsafe { GetModuleFileNameW(module as _, name.as_mut_ptr(), name.len() as u32) } as usize;
+        let path = String::from_utf16_lossy(&name[..len.min(name.len())]);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or("?").to_owned();
+        format!("{file}+{:#x}", at - module)
+    };
+    frames[..n as usize].iter().map(frame).collect::<Vec<_>>().join(" < ")
 }
 
 /// What a noted host object was, logged when the host destroys the object:
@@ -1367,6 +1536,7 @@ pub(crate) fn note_texture(what: &'static str, texture: &ID3D12Resource) {
 struct Gone {
     methods: &'static GoneMethods,
     refs: AtomicU32,
+    report_on_release: std::sync::atomic::AtomicBool,
     what: &'static str,
     shape: String,
     /// The object, as [`LET_GO`] has it.
@@ -1389,15 +1559,17 @@ static GONE_METHODS: GoneMethods = GoneMethods { query: Gone::query, add_ref: Go
 impl Gone {
     /// Gives `object` a [`Gone`] that logs `what` and `shape` when the host
     /// destroys it.
-    fn attach(object: &ID3D12Resource, what: &'static str, shape: String) {
-        Gone::attach_as(object, &GONE_KEY, what, shape);
+    fn attach(object: &ID3D12Resource, what: &'static str, shape: String) -> bool {
+        Gone::attach_as(object, &GONE_KEY, what, shape)
     }
 
     /// [`Gone::attach`] under `key`: an object has one `Gone` for each key.
-    fn attach_as(object: &ID3D12Resource, key: &windows::core::GUID, what: &'static str, shape: String) {
+    fn attach_as(object: &ID3D12Resource, key: &windows::core::GUID, what: &'static str, shape: String) -> bool {
         let gone = Box::into_raw(Box::new(Gone {
             methods: &GONE_METHODS,
             refs: AtomicU32::new(1),
+            // The other observers rely on their release callbacks to clean up records even if attachment fails.
+            report_on_release: std::sync::atomic::AtomicBool::new(*key != GONE_KEY),
             what,
             shape,
             #[cfg(feature = "diagnostics")]
@@ -1410,7 +1582,11 @@ impl Gone {
         // of its own.
         if let Err(e) = unsafe { object.SetPrivateDataInterface(key, &unknown) } {
             tracing::warn!(error = %e, what, "noted host objects: one takes no private data; its end is not said");
+            return false;
         }
+        // SAFETY: `unknown` still owns our reference.
+        unsafe { &*gone }.report_on_release.store(true, Ordering::Release);
+        true
     }
 
     unsafe extern "system" fn query(
@@ -1442,14 +1618,26 @@ impl Gone {
         // SAFETY: a live `Gone`.
         let left = unsafe { &*this.cast::<Gone>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
+            // SAFETY: the last reference: made by `Box::into_raw` in `attach_as`.
             let gone = unsafe { Box::from_raw(this.cast::<Gone>()) };
+            if !gone.report_on_release.load(Ordering::Acquire) {
+                return left;
+            }
             #[cfg(feature = "diagnostics")]
             if gone.what == crate::shows::WHAT {
                 crate::shows::gone(gone.object, &gone.shape);
                 return left;
             }
-            tracing::debug!(what = gone.what, "noted host objects: one gone, {}", gone.shape);
+            #[cfg(feature = "diagnostics")]
+            let life = if gone.what == LET_GO_WHAT { String::new() } else { life_ended(gone.object, gone.what) };
+            #[cfg(not(feature = "diagnostics"))]
+            let life = "";
+            tracing::debug!(
+                what = gone.what,
+                t = format_args!("{:.6}", card_clock_seconds()),
+                "noted host objects: one gone, {}{life}",
+                gone.shape
+            );
             #[cfg(feature = "diagnostics")]
             if gone.what == LET_GO_WHAT {
                 let mut let_go = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
