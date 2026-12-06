@@ -13785,20 +13785,40 @@ impl Host {
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let swap_chain = match proxied {
+            let (swap_chain, streamline) = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
-                    swap_chain
+                    (swap_chain, true)
                 }
                 Some(Err(e)) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
+                    let swap_chain = factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?;
+                    (swap_chain, false)
+                }
+                None => (
                     factory
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                        .cast::<IDXGISwapChain3>()?,
+                    false,
+                ),
+            };
+            // AMD's frame generation swap chain over ours, when asked for
+            // (`crate::fsrfg::wrap`): FSR frame generation then shows and
+            // paces its frames itself. Not over Streamline's proxy: each of
+            // the two presents and paces generated frames of its own, and
+            // neither is made to sit under the other.
+            let swap_chain = if streamline {
+                if crate::fsrfg::proxy_asked() {
+                    tracing::warn!(
+                        "FSR frame generation: AMD's swap chain was asked for (LARP_FSR_FG_PROXY=1), but the swap chain is \
+                         Streamline's; the layer shows and paces FSR's frames itself"
+                    );
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                swap_chain
+            } else {
+                crate::fsrfg::wrap(&swap_chain, &self.queues[crate::queues::GRAPHICS]).unwrap_or(swap_chain)
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
