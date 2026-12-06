@@ -70,11 +70,11 @@ All variables below are allowlisted in `linux/run.sh`. Short aliases from `larp-
 | Variable | Values / Default | Description |
 |---|---|---|
 | `LARP_UPSCALER` | `off`, `dlss`, `fsr`, `dittosr` (or `0`..`3`) | Selects the active upscaler (`linux/run.sh` defaults to `dlss` / `fsr` when present). |
-| `LARP_UPSCALER_SCALE` | `native`, `ultra quality`, `quality`, `balanced`, `performance`, `ultra performance`, or `0.33..1.0` | Internal render scale factor (`linux/run.sh` defaults to `balanced` when an upscaler is active). |
+| `LARP_UPSCALER_SCALE` | `native`, `ultra quality`, `quality`, `balanced`, `performance`, `ultra performance`, or `0.33..1.0` | Internal render scale factor (`linux/run.sh` defaults to `balanced` when an upscaler is active; set it empty, `LARP_UPSCALER_SCALE=`, to choose it in the layer's menu instead). |
 | `LARP_SHARPENING` | `off` or `0.0..1.0` (default `off`) | Upscaler sharpening pass intensity. |
 | `LARP_REFLEX` | `off`, `on`, `boost` | NVIDIA Reflex low-latency mode (`linux/run.sh` defaults to `boost` with DLSS). |
-| `LARP_FRAME_GENERATION` | `off`, `2x`, `3x`, `4x` | Frame generation multiplier (`linux/run.sh` defaults to `2x` when `nvngx_dlssg.dll` is present). |
-| `LARP_FRAME_GENERATOR` | `dlss`, `fsr`, `mvfg`, `ditto` (or `1`..`4`) | Chooses the frame generation backend. |
+| `LARP_FRAME_GENERATION` | `off`, `2x`, `3x`, `4x` | Frame generation multiplier (`linux/run.sh` defaults to `2x` when `nvngx_dlssg.dll` is present; set it empty, `LARP_FRAME_GENERATION=`, to choose it in the layer's menu instead). |
+| `LARP_FRAME_GENERATOR` | `dlss`, `fsr`, `mvfg`, `ditto` (or `1`..`4`) | Chooses the frame generation backend (`linux/run.sh` defaults to `dlss` with `nvngx_dlssg.dll`; set it empty to choose it in the layer's menu). A setting a variable fixes is locked in the menu. |
 | `LARP_FSR_FG_PROXY` | `0`, `1` (default `0`) | Wraps swap chain in AMD's frame generation swap chain when using FSR FG (short alias `FSR_FG_PROXY`). |
 | `LARP_FSR_SWAPCHAIN_VERSION` | string (default newest FSR 4) | Version selector for AMD FG swap chain under `LARP_FSR_FG_PROXY=1` (short alias `FSR_SWAPCHAIN_VERSION`). |
 
