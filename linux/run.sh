@@ -413,6 +413,7 @@ dlss_symlinks=()
 # (patches/vkd3d-proton-wave32.patch) reads VKD3D_FORCE_WAVE32.
 VKD3D_PROTON_USED="Proton's own"
 VKD3D_PROTON_WARNING=""
+RDNA2_NOTE=""
 VKD3D_PATCHED_DIR=""
 case "$GPU_VENDOR" in
   nvidia)
@@ -465,6 +466,12 @@ case "$GPU_VENDOR" in
     else
       VKD3D_PROTON_WARNING="warning: no patched vkd3d-proton in $LOCAL_VKD3D_CUSTOM_DIR. On an AMD GPU, Proton's own build leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Build vkd3d-proton with the patches in patches/ and put its d3d12.dll and d3d12core.dll there (see docs/linux.md)."
       printf '%s\n' "$VKD3D_PROTON_WARNING" >&2
+    fi
+
+    # The workaround stays off: only testers' reports say a card needs it.
+    if [[ -z "${LARP_RT_COPY_SRV:-}" ]] && larp_has_rdna2_gpu; then
+      RDNA2_NOTE="note: this is an AMD RDNA 2 GPU. If ray tracing looks wrong, start with RT_COPY_SRV=1, an experimental workaround for these cards under RADV (see docs/linux.md). RT_COPY_SRV=0 hides this note."
+      printf '%s\n' "$RDNA2_NOTE" >&2
     fi
 
     if [[ "$PRINT_ENV" -eq 0 && -d "$SYS32" ]]; then
@@ -830,6 +837,7 @@ fi
   fi
   printf '[launcher] vkd3d-proton=%s vkd3d_force_wave32=%s\n' "$VKD3D_PROTON_USED" "$WAVE32_SHOWN"
   if [[ -n "$VKD3D_PROTON_WARNING" ]]; then printf '[launcher] %s\n' "$VKD3D_PROTON_WARNING"; fi
+  if [[ -n "$RDNA2_NOTE" ]]; then printf '[launcher] %s\n' "$RDNA2_NOTE"; fi
   printf '[launcher] vkd3d_config=%s winedlloverrides=%s glibc_tunables=%s disable_lsfgvk=%s\n' \
     "${VKD3D_CONFIG:-unset}" "${WINEDLLOVERRIDES:-unset}" "$GLIBC_TUNABLES" "$DISABLE_LSFGVK"
   printf '[launcher] larp_exe=%s build=%s\n' "$LARP_EXE" "$EXE_BUILD"
