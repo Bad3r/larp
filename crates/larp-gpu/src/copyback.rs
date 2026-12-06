@@ -94,10 +94,13 @@ pub(crate) fn render_target_wanted(resource: crate::object::This) -> bool {
 /// resource live ([`buffers::note_photo_write`]), never read.
 pub(crate) fn photo_written(runs: &[&HostList]) -> bool {
     let photos = buffers::phone_photos();
-    !photos.is_empty()
-        && runs
-            .iter()
-            .any(|run| run.wrote().into_iter().any(|(resource, _)| photos.contains(&resource)))
+    !photos.is_empty() && runs.iter().any(|run| run.wrote_any(|resource| photos.contains(&resource)))
+}
+
+/// Whether a phone-camera photo target may be written: false until one
+/// is, so a submission collects its lists for [`photo_written`] only then.
+pub(crate) fn photo_pending() -> bool {
+    buffers::any_phone_photo()
 }
 
 /// A copy into a texture's readback buffer recorded behind a submission,
