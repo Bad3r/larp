@@ -214,6 +214,39 @@ larp_detect_gpu() {
   fi
 }
 
+# Whether PCI device ID $1 (as sysfs gives it, 0x73bf) is an AMD RDNA 2 GPU. The list matches
+# is_rdna2_device_id in crates/larp-gpu/src/host.rs; 0x73f0 is a Navi 33 (RDNA 3).
+larp_is_rdna2_device() {
+  case "${1,,}" in
+    0x73a?|0x73bf|0x73c?|0x73d?|0x73e?|0x73ff|0x742[0-4]|0x743f|0x1435|0x1506|0x163f|0x164d|0x164e|0x1681)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Whether the game plays on an AMD RDNA 2 GPU. A MESA_VK_DEVICE_SELECT that names a card
+# (vendor:device) decides alone; otherwise any display-class AMD device counts.
+larp_has_rdna2_gpu() {
+  local select="${MESA_VK_DEVICE_SELECT:-}" dev
+  select="${select,,}"
+  if [[ "$select" =~ ^0*([0-9a-f]{1,4}):0*([0-9a-f]{1,4}) ]]; then
+    [[ "${BASH_REMATCH[1]}" == "1002" ]] && larp_is_rdna2_device "0x${BASH_REMATCH[2]}"
+    return
+  fi
+  for dev in /sys/bus/pci/devices/*; do
+    [[ "$(cat "$dev/vendor" 2>/dev/null)" == "0x1002" ]] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in
+      0x03*)
+        if larp_is_rdna2_device "$(cat "$dev/device" 2>/dev/null)"; then
+          return 0
+        fi
+        ;;
+    esac
+  done
+  return 1
+}
+
 larp_wine_system32_dir() {
   printf '%s/pfx/drive_c/windows/system32\n' "$WINEPREFIX"
 }
