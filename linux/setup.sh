@@ -36,6 +36,12 @@ SKIP_DLSS=0
 FORCE_DLSS=0
 ACCEPT_DLSS_LICENSE="${DLSS_ACCEPT_LICENSE:-0}"
 DLSS_SOURCE_ARG=""
+SKIP_FSR=0
+FORCE_FSR=0
+ACCEPT_FSR_LICENSE="${FSR_ACCEPT_LICENSE:-0}"
+SKIP_STREAMLINE=0
+FORCE_STREAMLINE=0
+ACCEPT_STREAMLINE_LICENSE="${STREAMLINE_ACCEPT_LICENSE:-0}"
 
 D3DCOMPILER_VERSION="${D3DCOMPILER_VERSION:-10.0.26100.7705}"
 D3DCOMPILER_SHA256="${D3DCOMPILER_SHA256:-ff455660bee071a744715a9665666fa29c07681579d3d815959a9eec5a556424}"
@@ -63,6 +69,36 @@ DLSS_URL="${DLSS_URL:-$DLSS_BASE_URL/nvngx_dlss.dll}"
 DLSSG_SHA256="${DLSSG_SHA256:-8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7}"
 DLSSD_SHA256="${DLSSD_SHA256:-b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee}"
 
+# The FSR runtime of AMD's FidelityFX SDK: the loader, the upscaler and the
+# frame generator. The loader picks FSR 4 on the cards that have it, else 3.1.
+FSR_VERSION="${FSR_VERSION:-v2.4.0}"
+FSR_BASE_URL="${FSR_BASE_URL:-https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/$FSR_VERSION/Kits/FidelityFX/signedbin}"
+FSR_LICENSE_URL="https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/$FSR_VERSION/docs/license.md"
+FSR_LOADER_SHA256="${FSR_LOADER_SHA256:-e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb}"
+FSR_UPSCALER_SHA256="${FSR_UPSCALER_SHA256:-aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace}"
+FSR_FRAMEGEN_SHA256="${FSR_FRAMEGEN_SHA256:-e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6}"
+FSR_DLLS=(amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll)
+FSR_STAMP="FidelityFX SDK $FSR_VERSION $FSR_LOADER_SHA256 $FSR_UPSCALER_SHA256 $FSR_FRAMEGEN_SHA256"
+
+# NVIDIA Streamline, which LARP_FG_BACKEND=streamline runs DLSS frame generation
+# and Reflex through: the interposer, its plugins and the DLSS-G model.
+STREAMLINE_VERSION="${STREAMLINE_VERSION:-v2.14.16}"
+STREAMLINE_ASSET="${STREAMLINE_ASSET:-streamline-sdk-$STREAMLINE_VERSION.zip}"
+STREAMLINE_URL="${STREAMLINE_URL:-https://github.com/NVIDIA-RTX/Streamline/releases/download/$STREAMLINE_VERSION/$STREAMLINE_ASSET}"
+STREAMLINE_LICENSE_URL="https://github.com/NVIDIA-RTX/Streamline/blob/$STREAMLINE_VERSION/license.txt"
+STREAMLINE_SHA256="${STREAMLINE_SHA256:-32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b}"
+STREAMLINE_DLLS=(sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_d.dll sl.dlss_g.dll
+  sl.deepdvc.dll sl.directsr.dll sl.nis.dll sl.nvperf.dll sl.pcl.dll sl.reflex.dll
+  nvngx_dlssg.dll NvLowLatencyVk.dll)
+# What larp.exe loads (crates/larp-gpu/src/slfg.rs); the rest of STREAMLINE_DLLS is the SDK's.
+# shellcheck disable=SC2034 # fetched_set_state reads it by name.
+STREAMLINE_REQUIRED=(sl.interposer.dll sl.common.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlssg.dll)
+STREAMLINE_STAMP="Streamline $STREAMLINE_VERSION $STREAMLINE_SHA256"
+
+# What setup.sh writes beside the FSR and Streamline DLLs it installs. A folder
+# with any of those DLLs but without this file holds the user's own.
+FETCH_STAMP=".fetched-by-setup.sh"
+
 usage() {
   cat <<'EOF'
 Usage: linux/setup.sh [options]
@@ -71,7 +107,8 @@ Interactive guided setup (when run in a terminal) or scripted setup for
 runtime directories, Proton prefix, native d3dcompiler_47.dll (host ray tracing),
 native Visual C++ 2015-2022 Redistributable DLLs, optional debugging DLLs
 (dxil.dll, dbghelp.dll, WinPixGpuCapturer.dll, WinPixTimingCapturer.dll),
-and optional NVIDIA DLSS (nvngx_dlss.dll, nvngx_dlssg.dll, nvngx_dlssd.dll) outside the larp repository.
+optional NVIDIA DLSS (nvngx_dlss.dll, nvngx_dlssg.dll, nvngx_dlssd.dll), optional AMD FSR
+(FidelityFX SDK DLLs) and optional NVIDIA Streamline outside the larp repository.
 
 Options:
   --check                        Check current Linux setup status without modifying anything
@@ -80,6 +117,12 @@ Options:
   --accept-dlss-license          Accept NVIDIA RTX SDKs license and fetch x64 nvngx_dlss/dlssg/dlssd.dll
   --skip-dlss                    Skip NVIDIA DLSS setup
   --force-dlss                   Reinstall the DLSS DLLs even if already present
+  --accept-fsr-license           Accept the AMD FidelityFX SDK license and fetch the x64 FSR DLLs
+  --skip-fsr                     Skip AMD FSR setup
+  --force-fsr                    Reinstall the FSR DLLs even if already present
+  --accept-streamline-license    Accept the NVIDIA Streamline SDK license and fetch its x64 DLLs
+  --skip-streamline              Skip NVIDIA Streamline setup
+  --force-streamline             Reinstall the Streamline DLLs even if already present
   --d3dcompiler <path>           Install a user-provided 64-bit native d3dcompiler_47.dll
   --accept-d3dcompiler-license   Accept the Microsoft Windows SDK license and extract x64 d3dcompiler_47.dll
   --skip-d3dcompiler             Skip installation of native d3dcompiler_47.dll
@@ -135,6 +178,30 @@ while [[ $# -gt 0 ]]; do
       ;;
     --force-dlss)
       FORCE_DLSS=1
+      shift
+      ;;
+    --accept-fsr-license)
+      ACCEPT_FSR_LICENSE=1
+      shift
+      ;;
+    --skip-fsr)
+      SKIP_FSR=1
+      shift
+      ;;
+    --force-fsr)
+      FORCE_FSR=1
+      shift
+      ;;
+    --accept-streamline-license)
+      ACCEPT_STREAMLINE_LICENSE=1
+      shift
+      ;;
+    --skip-streamline)
+      SKIP_STREAMLINE=1
+      shift
+      ;;
+    --force-streamline)
+      FORCE_STREAMLINE=1
       shift
       ;;
     --d3dcompiler)
@@ -684,6 +751,110 @@ fetch_github_dlss() {
   printf '%s\n' "$cached_dll"
 }
 
+# fetched_set_state <dir> <stamp> <required-array> <all-array>: the state of a
+# DLL set in <dir>. With setup.sh's stamp beside it: "current" when the stamp is
+# <stamp> and every required DLL is a native 64-bit PE, else "stale" (an older
+# pin or an install cut short). Without the stamp: "own" when any DLL of the set
+# is there, else "missing".
+fetched_set_state() {
+  local dir="$1" stamp="$2" dll
+  local -n required="$3" all="$4"
+  if [[ -f "$dir/$FETCH_STAMP" ]]; then
+    if [[ "$(cat "$dir/$FETCH_STAMP")" != "$stamp" ]]; then
+      printf 'stale\n'
+      return 0
+    fi
+    for dll in "${required[@]}"; do
+      if ! larp_is_pe64 "$dir/$dll" || larp_is_wine_builtin "$dir/$dll"; then
+        printf 'stale\n'
+        return 0
+      fi
+    done
+    printf 'current\n'
+    return 0
+  fi
+  for dll in "${all[@]}"; do
+    if [[ -e "$dir/$dll" || -L "$dir/$dll" ]]; then
+      printf 'own\n'
+      return 0
+    fi
+  done
+  printf 'missing\n'
+}
+
+# fetch_fsr_dlls: the cache folder holding the verified FSR DLLs.
+fetch_fsr_dlls() {
+  local cache_dir="$LARP_LINUX_CACHE/fsr/$FSR_VERSION" dll sha
+  own_cleanup_in_subshell
+
+  if [[ "$ACCEPT_FSR_LICENSE" != "1" ]]; then
+    return 1
+  fi
+
+  for dll in "${FSR_DLLS[@]}"; do
+    case "$dll" in
+      amd_fidelityfx_loader_dx12.dll) sha="$FSR_LOADER_SHA256" ;;
+      amd_fidelityfx_upscaler_dx12.dll) sha="$FSR_UPSCALER_SHA256" ;;
+      amd_fidelityfx_framegeneration_dx12.dll) sha="$FSR_FRAMEGEN_SHA256" ;;
+    esac
+    download_pinned "$FSR_BASE_URL/$dll" "$cache_dir/$dll" "$sha" || return 1
+    if ! larp_is_pe64 "$cache_dir/$dll"; then
+      printf 'error: downloaded %s from %s is not a valid 64-bit PE DLL\n' "$dll" "$FSR_BASE_URL" >&2
+      return 1
+    fi
+  done
+  printf '%s\n' "$cache_dir"
+}
+
+# fetch_streamline_dlls: the cache folder holding the Streamline DLLs, unpacked
+# from the verified SDK archive.
+fetch_streamline_dlls() {
+  local cache_dir="$LARP_LINUX_CACHE/streamline/$STREAMLINE_VERSION"
+  local archive="$LARP_LINUX_CACHE/streamline/$STREAMLINE_ASSET"
+  local tmp="$cache_dir.partial.$$" dll
+  own_cleanup_in_subshell
+
+  if [[ "$ACCEPT_STREAMLINE_LICENSE" != "1" ]]; then
+    return 1
+  fi
+
+  if [[ "$(fetched_set_state "$cache_dir" "$STREAMLINE_STAMP" STREAMLINE_DLLS STREAMLINE_DLLS)" == current ]]; then
+    printf '%s\n' "$cache_dir"
+    return 0
+  fi
+
+  download_pinned "$STREAMLINE_URL" "$archive" "$STREAMLINE_SHA256" || return 1
+  CLEANUP+=("$tmp")
+  rm -rf "$tmp"
+  mkdir -p "$tmp" || return 1
+  for dll in "${STREAMLINE_DLLS[@]}"; do
+    if ! extract_zip_member "$archive" "bin/x64/$dll" "$tmp/$dll" || ! larp_is_pe64 "$tmp/$dll"; then
+      printf 'error: bin/x64/%s in %s is not a valid 64-bit PE DLL\n' "$dll" "$archive" >&2
+      return 1
+    fi
+  done
+  printf '%s\n' "$STREAMLINE_STAMP" > "$tmp/$FETCH_STAMP" || return 1
+  rm -rf "$cache_dir" || return 1
+  mv -T "$tmp" "$cache_dir" || return 1
+  # The unpacked DLLs carry the stamp; the 276 MB archive is not needed again.
+  rm -f "$archive"
+  printf '%s\n' "$cache_dir"
+}
+
+# install_fetched_set <src> <dest> <stamp> <dll>...: copies the DLLs into <dest>
+# and stamps them. Other files in <dest> (amdxcffx64.dll for --fsr4-fg) stay.
+# Until the last copy lands, the stamp says "incomplete", which reads as stale.
+install_fetched_set() {
+  local src="$1" dest="$2" stamp="$3" dll
+  shift 3
+  mkdir -p "$dest" || return 1
+  printf 'incomplete\n' > "$dest/$FETCH_STAMP" || return 1
+  for dll in "$@"; do
+    larp_install_if_changed "$src/$dll" "$dest/$dll" 1 || return 1
+  done
+  printf '%s\n' "$stamp" > "$dest/$FETCH_STAMP"
+}
+
 GPU_VENDOR="$(larp_detect_gpu)"
 PROTON_DIR="$(larp_find_proton || true)"
 
@@ -744,6 +915,13 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   else
     printf '  aftermath:     not staged (NVIDIA Developer login required; disabled under Wine)\n'
   fi
+  fsr_state="$(fetched_set_state "$LARP_LINUX_DATA/fsr" "$FSR_STAMP" FSR_DLLS FSR_DLLS)"
+  case "$fsr_state" in
+    current) printf '  fsr:           AMD FidelityFX SDK %s DLLs in %s/fsr\n' "$FSR_VERSION" "$LARP_LINUX_DATA" ;;
+    own) printf '  fsr:           your own FSR DLLs in %s/fsr\n' "$LARP_LINUX_DATA" ;;
+    stale) printf '  fsr:           an older or incomplete setup.sh download in %s/fsr (FSR_ACCEPT_LICENSE=1 updates it)\n' "$LARP_LINUX_DATA" ;;
+    *) printf '  fsr:           not installed (optional FSR upscaling and frame generation)\n' ;;
+  esac
   if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     for dll in nvngx_dlss.dll nvngx_dlssg.dll nvngx_dlssd.dll; do
       if [[ -e "$LARP_LINUX_DLSS_DIR/$dll" ]]; then
@@ -752,6 +930,13 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
         printf '  %s: missing in %s\n' "$dll" "$LARP_LINUX_DLSS_DIR"
       fi
     done
+    sl_state="$(fetched_set_state "$LARP_LINUX_DATA/streamline" "$STREAMLINE_STAMP" STREAMLINE_REQUIRED STREAMLINE_DLLS)"
+    case "$sl_state" in
+      current) printf '  streamline:    NVIDIA Streamline %s in %s/streamline\n' "$STREAMLINE_VERSION" "$LARP_LINUX_DATA" ;;
+      own) printf '  streamline:    your own Streamline DLLs in %s/streamline\n' "$LARP_LINUX_DATA" ;;
+      stale) printf '  streamline:    an older or incomplete setup.sh download in %s/streamline (STREAMLINE_ACCEPT_LICENSE=1 updates it)\n' "$LARP_LINUX_DATA" ;;
+      *) printf '  streamline:    not installed (optional LARP_FG_BACKEND=streamline)\n' ;;
+    esac
   fi
   exit 0
 fi
@@ -782,6 +967,13 @@ if [[ "$SKIP_PIX" -eq 0 && "$ACCEPT_PIX_LICENSE" == "1" ]]; then
   command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || missing_tools+=(curl)
 fi
 if [[ "$GPU_VENDOR" == "nvidia" && "$SKIP_DLSS" -eq 0 && ( "$IS_INTERACTIVE" -eq 1 || "$ACCEPT_DLSS_LICENSE" == "1" ) ]]; then
+  command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || missing_tools+=(curl)
+fi
+if [[ "$SKIP_FSR" -eq 0 && ( "$IS_INTERACTIVE" -eq 1 || "$ACCEPT_FSR_LICENSE" == "1" ) ]]; then
+  command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || missing_tools+=(curl)
+fi
+if [[ "$GPU_VENDOR" == "nvidia" && "$SKIP_STREAMLINE" -eq 0 && ( "$IS_INTERACTIVE" -eq 1 || "$ACCEPT_STREAMLINE_LICENSE" == "1" ) ]]; then
+  extract_tool >/dev/null 2>&1 || missing_tools+=(unzip)
   command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || missing_tools+=(curl)
 fi
 
@@ -1297,6 +1489,76 @@ EOF
       printf "note: %s is the NVIDIA driver's copy; DLSS_ACCEPT_LICENSE=1 linux/setup.sh installs NVIDIA/DLSS %s's.\n" "$dll" "$DLSS_VERSION"
     fi
   done
+fi
+
+# --- AMD FSR (FidelityFX SDK DLLs for the F10 menu's FSR rows, any GPU) ---
+if [[ "$SKIP_FSR" -eq 0 ]]; then
+  FSR_DEST_DIR="$LARP_LINUX_DATA/fsr"
+  fsr_state="$(fetched_set_state "$FSR_DEST_DIR" "$FSR_STAMP" FSR_DLLS FSR_DLLS)"
+  if [[ "$FORCE_FSR" -eq 0 && "$fsr_state" == current ]]; then
+    printf 'AMD FidelityFX SDK %s DLLs already present in %s.\n' "$FSR_VERSION" "$FSR_DEST_DIR"
+  elif [[ "$FORCE_FSR" -eq 0 && "$fsr_state" == own ]]; then
+    printf 'Keeping your own FSR DLLs in %s (--force-fsr replaces them).\n' "$FSR_DEST_DIR"
+  else
+    if [[ "$IS_INTERACTIVE" -eq 1 && "$ACCEPT_FSR_LICENSE" != "1" ]]; then
+      printf '\nFSR upscaling and frame generation in the F10 menu need the AMD FidelityFX SDK DLLs in %s.\n' "$FSR_DEST_DIR"
+      if ask_yn "Download them from the official AMD FidelityFX SDK ($FSR_VERSION) repository?" y; then
+        printf '  License: %s\n' "$FSR_LICENSE_URL"
+        if ask_yn 'Do you accept the AMD FidelityFX SDK License Terms?' n; then
+          ACCEPT_FSR_LICENSE=1
+        fi
+      fi
+    fi
+    if [[ "$ACCEPT_FSR_LICENSE" == "1" ]]; then
+      if fsr_src="$(fetch_fsr_dlls)"; then
+        install_fetched_set "$fsr_src" "$FSR_DEST_DIR" "$FSR_STAMP" "${FSR_DLLS[@]}" || exit 1
+        printf 'Installed AMD FidelityFX SDK %s DLLs into %s.\n' "$FSR_VERSION" "$FSR_DEST_DIR"
+      else
+        printf 'warning: the FSR DLLs could not be fetched; the F10 menu will not offer FSR.\n' >&2
+      fi
+    elif [[ "$fsr_state" == stale ]]; then
+      printf 'note: the FSR DLLs in %s are an older or incomplete setup.sh download; FSR_ACCEPT_LICENSE=1 linux/setup.sh updates them to %s.\n' "$FSR_DEST_DIR" "$FSR_VERSION"
+    elif [[ "$fsr_state" != missing ]]; then
+      printf 'note: --force-fsr downloads only with the license accepted (FSR_ACCEPT_LICENSE=1 or --accept-fsr-license); keeping the DLLs in %s.\n' "$FSR_DEST_DIR"
+    else
+      printf 'note: no FSR DLLs in %s, so the F10 menu will not offer FSR. Read %s, then run FSR_ACCEPT_LICENSE=1 linux/setup.sh.\n' "$FSR_DEST_DIR" "$FSR_LICENSE_URL"
+    fi
+  fi
+fi
+
+# --- NVIDIA Streamline (LARP_FG_BACKEND=streamline) ---
+if [[ "$GPU_VENDOR" == "nvidia" && "$SKIP_STREAMLINE" -eq 0 ]]; then
+  STREAMLINE_DEST_DIR="$LARP_LINUX_DATA/streamline"
+  sl_state="$(fetched_set_state "$STREAMLINE_DEST_DIR" "$STREAMLINE_STAMP" STREAMLINE_REQUIRED STREAMLINE_DLLS)"
+  if [[ "$FORCE_STREAMLINE" -eq 0 && "$sl_state" == current ]]; then
+    printf 'NVIDIA Streamline %s already present in %s.\n' "$STREAMLINE_VERSION" "$STREAMLINE_DEST_DIR"
+  elif [[ "$FORCE_STREAMLINE" -eq 0 && "$sl_state" == own ]]; then
+    printf 'Keeping your own Streamline DLLs in %s (--force-streamline replaces them).\n' "$STREAMLINE_DEST_DIR"
+  else
+    if [[ "$IS_INTERACTIVE" -eq 1 && "$ACCEPT_STREAMLINE_LICENSE" != "1" ]]; then
+      printf '\nDLSS frame generation and Reflex through LARP_FG_BACKEND=streamline need NVIDIA Streamline in %s.\n' "$STREAMLINE_DEST_DIR"
+      if ask_yn "Download the NVIDIA Streamline SDK ($STREAMLINE_VERSION, 276 MB) from its official repository?" y; then
+        printf '  License: %s\n' "$STREAMLINE_LICENSE_URL"
+        if ask_yn 'Do you accept the NVIDIA Streamline SDK License Terms?' n; then
+          ACCEPT_STREAMLINE_LICENSE=1
+        fi
+      fi
+    fi
+    if [[ "$ACCEPT_STREAMLINE_LICENSE" == "1" ]]; then
+      if sl_src="$(fetch_streamline_dlls)"; then
+        install_fetched_set "$sl_src" "$STREAMLINE_DEST_DIR" "$STREAMLINE_STAMP" "${STREAMLINE_DLLS[@]}" || exit 1
+        printf 'Installed NVIDIA Streamline %s into %s.\n' "$STREAMLINE_VERSION" "$STREAMLINE_DEST_DIR"
+      else
+        printf 'warning: Streamline could not be fetched; LARP_FG_BACKEND=streamline will not start.\n' >&2
+      fi
+    elif [[ "$sl_state" == stale ]]; then
+      printf 'note: the Streamline DLLs in %s are an older or incomplete setup.sh download; STREAMLINE_ACCEPT_LICENSE=1 linux/setup.sh updates them to %s.\n' "$STREAMLINE_DEST_DIR" "$STREAMLINE_VERSION"
+    elif [[ "$sl_state" != missing ]]; then
+      printf 'note: --force-streamline downloads only with the license accepted (STREAMLINE_ACCEPT_LICENSE=1 or --accept-streamline-license); keeping the DLLs in %s.\n' "$STREAMLINE_DEST_DIR"
+    else
+      printf 'note: no Streamline in %s; the default ngx frame generation backend does not need it. Read %s, then run STREAMLINE_ACCEPT_LICENSE=1 linux/setup.sh.\n' "$STREAMLINE_DEST_DIR" "$STREAMLINE_LICENSE_URL"
+    fi
+  fi
 fi
 
 printf '\nSetup complete.\n'

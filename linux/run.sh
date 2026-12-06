@@ -409,7 +409,16 @@ elif [[ -d "$LOCAL_DATA_DIR/data/dualsense-icons" ]]; then
   export LARP_DUALSENSE_ICONS_PATH
 fi
 
+# FSR and Streamline as linux/setup.sh installs them, unless the caller named other folders.
+if [[ -z "${LARP_FSR_PATH:-}" && -f "$LOCAL_DATA_DIR/fsr/amd_fidelityfx_loader_dx12.dll" ]]; then
+  export LARP_FSR_PATH="$LOCAL_DATA_DIR/fsr"
+fi
+if [[ -z "${LARP_STREAMLINE_DIR:-}" && -f "$LOCAL_DATA_DIR/streamline/sl.interposer.dll" ]]; then
+  export LARP_STREAMLINE_DIR="$LOCAL_DATA_DIR/streamline"
+fi
+
 # larp.exe reads these as Windows paths.
+larp_prepare_wine_path_var LARP_FSR_PATH dir || true
 larp_prepare_wine_path_var LARP_CONTROLS_INI file || true
 larp_prepare_wine_path_var LARP_SDL_PATH dir || true
 larp_prepare_wine_path_var LARP_DITTOSR_PATH dir || true
@@ -848,6 +857,8 @@ LARP_CACHE_DIR:               $LARP_CACHE_DIR
 LARP_DATA_DIR:                $LARP_DATA_DIR
 LARP_SHADER_REPLACE:          ${LARP_SHADER_REPLACE:-}
 LARP_DLSS_PATH:               ${LARP_DLSS_PATH:-}
+LARP_FSR_PATH:                ${LARP_FSR_PATH:-}
+LARP_STREAMLINE_DIR:          ${LARP_STREAMLINE_DIR:-}
 LARP_UPSCALER:                ${LARP_UPSCALER:-}
 LARP_UPSCALER_SCALE:          ${LARP_UPSCALER_SCALE:-}
 LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
