@@ -432,7 +432,7 @@ case "${FSR4_FG,,}" in
   1|on|yes|true) FSR4_FG_ON=1 ;;
   ''|0|off|no|false) FSR4_FG_ON=0 ;;
   *)
-    printf 'error: LARP_FSR4_FG must be 0 or 1, not "%s".\n' "$FSR4_FG" >&2
+    printf 'error: LARP_FSR4_FG (or FSR4_FG) must be 0 or 1, not "%s".\n' "$FSR4_FG" >&2
     exit 1
     ;;
 esac
