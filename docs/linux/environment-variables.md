@@ -89,6 +89,7 @@ All variables below are allowlisted in `linux/run.sh`. Short aliases from `larp-
 | `LARP_MESH_COUNTS` | `exact` (unset by default) | Mesh shaders with `GS_ALLOC_REQ` declare requested output counts instead of maxima (short alias `MESH_COUNTS`). |
 | `LARP_RT_COPY_SRV` | `0`, `1` (default `0`) | Experimental AMD RDNA 2 ray-tracing triangle pool read-only SRV workaround under RADV (short alias `RT_COPY_SRV`). |
 | `LARP_SHADER_REPLACE` | `<dir>`, `0` | Directory containing compiled `.dxil` replacement shaders (`target/shader-replace/` built by `linux/build.sh`; do not point at raw `.hlsl` sources). |
+| `LARP_CACHE_GC` | `0`/`off`/`false`, `1` (default enabled) | Automatically prunes stale pipeline blobs, unused host folders, and old translated shader generations after a complete menu warm-up; set `0` to keep all old entries (short alias `CACHE_GC`). |
 | `LARP_DSTORAGE_STAGING_MB` | `16..512` (`128` in `run.sh`) | DirectStorage staging buffer size in MiB. |
 | `LARP_DSTORAGE_CACHE_GB` | integer GiB (`64` in `run.sh`) | Maximum DirectStorage decoded-asset disk cache size in GiB. |
 | `LARP_TRANSFER_STATS` | `0`, `1` (default `0`) | Logs queue copy/submission counts every 10 s (short alias `TRANSFER_STATS`). |
