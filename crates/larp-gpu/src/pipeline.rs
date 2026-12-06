@@ -948,6 +948,7 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) mod cache_gc;
 mod created;
 pub(crate) mod host;
 mod make;
@@ -975,9 +976,11 @@ pub fn stacks_at_stall(dump: fn()) {
 pub use make::configure_graphics_pipeline_residency;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
-/// creates, in `dir` (a folder of the cache) across runs.
-pub fn use_pipeline_cache(dir: std::path::PathBuf) {
-    blobs::use_pipeline_cache(dir);
+/// creates, in `dir` (a folder of the cache) across runs. `build` is what
+/// the executable was built from: a change to it is a change to the names
+/// a pipeline can have, so the sweep (`cache_gc`) runs again.
+pub fn use_pipeline_cache(dir: std::path::PathBuf, build: &str) {
+    blobs::use_pipeline_cache(dir, build);
 }
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
@@ -1008,7 +1011,7 @@ pub(crate) fn prepare_host() {
 /// (`created::save`).
 pub fn save_pipeline_cache() {
     blobs::end();
-    blobs::save_created();
+    let _ = blobs::save_created();
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
