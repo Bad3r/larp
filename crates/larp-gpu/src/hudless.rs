@@ -18,7 +18,7 @@
 //! for it since the target's last present.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -63,13 +63,33 @@ pub(crate) fn wanted() -> bool {
 static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
+/// A hudless copy returned by [`presented`] together with its GPU-busy token.
+/// Dropping it releases the caller's hold on the pool slot; the title's
+/// recording [`HostList`] also holds a clone until that list finishes on the GPU.
+#[derive(Clone)]
+pub(crate) struct HudlessCopy {
+    pub(crate) texture: ID3D12Resource,
+    _busy: Arc<()>,
+}
+
+/// One slot in the 4-texture pool, paired with a ref-counted GPU-busy token.
+struct Slot<R> {
+    resource: R,
+    raw: usize,
+    busy: Arc<()>,
+}
+
 /// A copy of a presented texture taken in front of the interface composite.
-struct Copied {
+struct CopiedEntry<R> {
     id: u64,
     /// The host texture copied (its address).
     target: usize,
-    texture: ID3D12Resource,
+    raw: usize,
+    resource: R,
+    busy: Arc<()>,
 }
+
+type Copied = CopiedEntry<ID3D12Resource>;
 
 /// The copies recorded in lists not submitted yet, and those submitted and
 /// not presented yet, in submission order.
@@ -82,7 +102,7 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    slots: [Slot<ID3D12Resource>; 4],
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -168,7 +188,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         }
         return;
     };
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some((copy, busy)) = hudless_texture(texture, id) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
@@ -180,12 +200,12 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     unsafe { list.list.CopyResource(&copy, texture) };
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
-    // The host copy outlives the title's release of its resource until the
-    // list has run.
-    list.hold(Box::new(host_texture));
+    // The host copy and slot busy token outlive the title's release of its
+    // resource until the recording list finishes on the GPU and resets.
+    list.hold(Box::new((host_texture, busy.clone())));
+    let raw = copy.as_raw() as usize;
     let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    push_pending(&mut pending, CopiedEntry { id, target: shown, raw, resource: copy, busy });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -205,12 +225,56 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     }
 }
 
+fn pick_free_slot<R: Clone>(
+    slots: &[Slot<R>; 4],
+    pending: &[CopiedEntry<R>],
+    submitted: &[CopiedEntry<R>],
+    id: u64,
+) -> Option<(R, Arc<()>)> {
+    // A slot is busy while any external guard (`HostList::hold`, `HUD_PENDING`,
+    // `HUD_SUBMITTED`, or `dlssfg::Presenting::retiring` via `HudlessCopy`) is
+    // alive, or while a pending/submitted entry names its resource.
+    let busy = |slot: &Slot<R>| {
+        Arc::strong_count(&slot.busy) > 1
+            || pending.iter().chain(submitted.iter()).any(|c| c.raw == slot.raw)
+    };
+    for i in 0..4 {
+        let pick = (id as usize + i) % 4;
+        if !busy(&slots[pick]) {
+            return Some((slots[pick].resource.clone(), slots[pick].busy.clone()));
+        }
+    }
+    None
+}
+
+fn push_pending<R>(pending: &mut Vec<CopiedEntry<R>>, entry: CopiedEntry<R>) {
+    let id = entry.id;
+    pending.retain(|c| id.saturating_sub(c.id) < 16);
+    pending.push(entry);
+}
+
+fn mark_submitted<R>(pending: &mut Vec<CopiedEntry<R>>, submitted: &mut Vec<CopiedEntry<R>>, id: u64) {
+    let at = pending.iter().position(|c| c.id == id);
+    if let Some(copied) = at.map(|i| pending.swap_remove(i)) {
+        if submitted.len() >= 8 {
+            submitted.remove(0);
+        }
+        submitted.push(copied);
+    }
+}
+
+fn take_presented<R>(submitted: &mut Vec<CopiedEntry<R>>, shown_addr: usize) -> Option<(R, Arc<()>)> {
+    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+    submitted.retain(|c| c.target != shown_addr);
+    first.map(|c| (c.resource, c.busy))
+}
+
 /// One of the four textures the colour without the interface is copied to
-/// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
-/// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+/// (the first of them, from `id` on, that no GPU-busy token or pending or
+/// submitted copy still names), made like `target` in the swap chain's format;
+/// `None` if `target` is no plain 2D texture of a format that is shown, or all
+/// four are in use.
+fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<(ID3D12Resource, Arc<()>)> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -238,25 +302,22 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+        let slots = (0..4)
+            .map(|_| {
+                let resource = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let raw = resource.as_raw() as usize;
+                Some(Slot { resource, raw, busy: Arc::new(()) })
+            })
             .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
+        let slots: [Slot<ID3D12Resource>; 4] = slots.try_into().ok()?;
+        *slot = Some(HudlessTextures { size, format: format.0, slots });
     }
-    let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
+    let slots = &slot.as_ref()?.slots;
+    // A texture with any live GPU guard or pending/submitted copy is not overwritten.
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
-    };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
-        }
+    if let Some(picked) = pick_free_slot(slots, &pending, &submitted, id) {
+        return Some(picked);
     }
     drop((pending, submitted));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
@@ -269,18 +330,9 @@ pub(crate) fn submitted(id: u64) {
     if id == 0 {
         return;
     }
-    let copied = {
-        let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
-    if let Some(copied) = copied {
-        let mut submitted = lock(&HUD_SUBMITTED);
-        if submitted.len() >= 8 {
-            submitted.remove(0);
-        }
-        submitted.push(copied);
-    }
+    let mut pending = lock(&HUD_PENDING);
+    let mut submitted = lock(&HUD_SUBMITTED);
+    mark_submitted(&mut pending, &mut submitted, id);
 }
 
 /// At a present of host texture `shown`: it is one the title presents
@@ -288,14 +340,14 @@ pub(crate) fn submitted(id: u64) {
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+pub(crate) fn presented(shown: &ID3D12Resource) -> Option<HudlessCopy> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
+    let first = take_presented(&mut submitted, shown_addr);
+    drop(submitted);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
@@ -320,5 +372,262 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    first.map(|(texture, busy)| HudlessCopy { texture, _busy: busy })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_slots() -> [Slot<usize>; 4] {
+        [
+            Slot { resource: 100, raw: 100, busy: Arc::new(()) },
+            Slot { resource: 200, raw: 200, busy: Arc::new(()) },
+            Slot { resource: 300, raw: 300, busy: Arc::new(()) },
+            Slot { resource: 400, raw: 400, busy: Arc::new(()) },
+        ]
+    }
+
+    #[test]
+    fn slot_stays_busy_across_presented_and_eviction_while_list_or_copy_guard_lives() {
+        let slots = test_slots();
+        let mut pending = Vec::new();
+        let mut submitted = Vec::new();
+
+        // Fill all 4 slots across 4 frames targeting the same presented surface.
+        let mut list_guards = Vec::new();
+        for id in 1..=4u64 {
+            let (res, busy) = pick_free_slot(&slots, &pending, &submitted, id).unwrap();
+            list_guards.push(busy.clone());
+            push_pending(&mut pending, CopiedEntry { id, target: 0xABCD, raw: res, resource: res, busy });
+            mark_submitted(&mut pending, &mut submitted, id);
+        }
+
+        // All 4 slots are busy even before presented() runs.
+        assert!(pick_free_slot(&slots, &pending, &submitted, 5).is_none());
+
+        // presented() removes entry 1 (slot 1 => resource 200) and discards entries 2..=4 from `submitted`.
+        let (presented_res, presented_guard) = take_presented(&mut submitted, 0xABCD).unwrap();
+        assert_eq!(presented_res, 200);
+        assert!(submitted.is_empty());
+
+        // Even though `submitted` is empty, all 4 slots remain busy because
+        // `list_guards` (title HostLists) and `presented_guard` (dlssfg) are still live.
+        assert!(pick_free_slot(&slots, &pending, &submitted, 5).is_none());
+
+        // Dropping the list guard for entry 1 still leaves slot 1 busy because `presented_guard` lives.
+        let guard0 = list_guards.remove(0);
+        drop(guard0);
+        assert!(pick_free_slot(&slots, &pending, &submitted, 5).is_none());
+
+        // Dropping `presented_guard` frees slot 1 (resource 200) for reuse!
+        drop(presented_guard);
+        let (reused, _reused_guard) = pick_free_slot(&slots, &pending, &submitted, 5).unwrap();
+        assert_eq!(reused, 200);
+
+        // Dropping list guard for entry 2 frees slot 2 (resource 300) even though it was evicted by retain().
+        drop(list_guards.remove(0));
+        let (reused2, _) = pick_free_slot(&slots, &pending, &submitted, 2).unwrap();
+        assert_eq!(reused2, 300);
+    }
+
+    #[test]
+    fn pending_and_submitted_eviction_do_not_free_gpu_busy_slot() {
+        let slots = test_slots();
+        let mut pending = Vec::new();
+        let mut submitted = Vec::new();
+
+        // Slot 1 (id=1 => resource 200) recorded and pruned by id=17 (`id.saturating_sub(c.id) < 16`).
+        let (res1, busy1) = pick_free_slot(&slots, &pending, &submitted, 1).unwrap();
+        let list_guard1 = busy1.clone();
+        push_pending(&mut pending, CopiedEntry { id: 1, target: 0x1, raw: res1, resource: res1, busy: busy1 });
+
+        let (res2, busy2) = pick_free_slot(&slots, &pending, &submitted, 2).unwrap();
+        let list_guard2 = busy2.clone();
+        push_pending(&mut pending, CopiedEntry { id: 2, target: 0x2, raw: res2, resource: res2, busy: busy2 });
+
+        let (res3, busy3) = pick_free_slot(&slots, &pending, &submitted, 3).unwrap();
+        let list_guard3 = busy3.clone();
+        push_pending(&mut pending, CopiedEntry { id: 3, target: 0x3, raw: res3, resource: res3, busy: busy3 });
+
+        // Evict id=1 from `pending` by pushing id=17 on the remaining free slot.
+        let (res4, busy4) = pick_free_slot(&slots, &pending, &submitted, 17).unwrap();
+        let list_guard4 = busy4.clone();
+        push_pending(&mut pending, CopiedEntry { id: 17, target: 0x4, raw: res4, resource: res4, busy: busy4 });
+        assert!(!pending.iter().any(|c| c.id == 1));
+
+        // Slot 1 is STILL busy because `list_guard1` has not finished/reset.
+        assert!(pick_free_slot(&slots, &pending, &submitted, 1).is_none());
+
+        // Move id=2, 3, 17 through submitted and evict id=2 via >= 8 cap (e.g., from earlier resize pool).
+        mark_submitted(&mut pending, &mut submitted, 2);
+        mark_submitted(&mut pending, &mut submitted, 3);
+        mark_submitted(&mut pending, &mut submitted, 17);
+        for extra in 20..26u64 {
+            push_pending(
+                &mut pending,
+                CopiedEntry { id: extra, target: 0x99, raw: 999, resource: 999, busy: Arc::new(()) },
+            );
+            mark_submitted(&mut pending, &mut submitted, extra);
+        }
+        // id=2 was evicted from `submitted`, yet all 4 slots stay busy while their list guards live.
+        assert!(!submitted.iter().any(|c| c.id == 2));
+        assert!(pick_free_slot(&slots, &pending, &submitted, 2).is_none());
+
+        drop((list_guard1, list_guard2, list_guard3, list_guard4));
+        let (freed, _) = pick_free_slot(&slots, &pending, &submitted, 2).unwrap();
+        assert_eq!(freed, res2);
+    }
+
+    #[test]
+    fn concurrent_slot_allocation_eviction_and_guard_drop_never_reuse_busy_slot() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PoolState {
+            slots: [Slot<usize>; 4],
+            pending: Vec<CopiedEntry<usize>>,
+            submitted: Vec<CopiedEntry<usize>>,
+        }
+
+        // Drops `active` count before dropping `_busy` so any observer seeing
+        // `Arc::strong_count(&slot.busy) == 1` is guaranteed `active == 0`.
+        struct GpuHold {
+            active: Arc<AtomicUsize>,
+            _busy: Arc<()>,
+        }
+
+        impl Drop for GpuHold {
+            fn drop(&mut self) {
+                self.active.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let slot_active: [Arc<AtomicUsize>; 4] = std::array::from_fn(|_| Arc::new(AtomicUsize::new(0)));
+        let pool = Arc::new(Mutex::new(PoolState {
+            slots: test_slots(),
+            pending: Vec::new(),
+            submitted: Vec::new(),
+        }));
+        let next_id = Arc::new(AtomicU64::new(1));
+        let (tx_sub, rx_sub) = std::sync::mpsc::channel::<u64>();
+        let (tx_gpu, rx_gpu) = std::sync::mpsc::channel::<GpuHold>();
+
+        // GPU completion thread simulating asynchronous HostList/dlssfg fence completion.
+        let gpu_reaper = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok(item) = rx_gpu.recv() {
+                held.push(item);
+                if held.len() >= 3 {
+                    held.remove(0);
+                }
+            }
+        });
+
+        // Submitter thread moving pending -> submitted (exercising >= 8 eviction).
+        let pool_sub = pool.clone();
+        let submitter = std::thread::spawn(move || {
+            while let Ok(id) = rx_sub.recv() {
+                let mut p = lock(&pool_sub);
+                let PoolState { pending, submitted, .. } = &mut *p;
+                mark_submitted(pending, submitted, id);
+            }
+        });
+
+        // Presenter thread taking presented copies and holding HudlessCopy guards out of order.
+        let pool_pres = pool.clone();
+        let slot_active_pres = slot_active.clone();
+        let stop_pres = Arc::new(AtomicBool::new(false));
+        let stop_pres_w = stop_pres.clone();
+        let presenter = std::thread::spawn(move || {
+            let mut copy_guards: Vec<GpuHold> = Vec::new();
+            while !stop_pres_w.load(Ordering::Acquire) {
+                let taken = {
+                    let mut p = lock(&pool_pres);
+                    take_presented(&mut p.submitted, 0xABCD)
+                };
+                if let Some((res, busy)) = taken {
+                    let idx = (res / 100) - 1;
+                    slot_active_pres[idx].fetch_add(1, Ordering::AcqRel);
+                    copy_guards.push(GpuHold {
+                        active: slot_active_pres[idx].clone(),
+                        _busy: busy,
+                    });
+                    if copy_guards.len() > 2 {
+                        copy_guards.remove(0);
+                    }
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        // Two recording threads exhausting the 4-slot pool concurrently.
+        let mut recorders = Vec::new();
+        for t in 0..2 {
+            let pool_r = pool.clone();
+            let id_r = next_id.clone();
+            let slot_active_r = slot_active.clone();
+            let tx_sub_r = tx_sub.clone();
+            let tx_gpu_r = tx_gpu.clone();
+            recorders.push(std::thread::spawn(move || {
+                for i in 0..200 {
+                    let id = id_r.fetch_add(1, Ordering::Relaxed);
+                    let picked = {
+                        let mut p = lock(&pool_r);
+                        let PoolState { slots, pending, submitted } = &mut *p;
+                        if let Some((res, busy)) = pick_free_slot(slots, pending, submitted, id) {
+                            let idx = (res / 100) - 1;
+                            assert_eq!(
+                                slot_active_r[idx].load(Ordering::Acquire),
+                                0,
+                                "slot {idx} picked while still GPU-busy"
+                            );
+                            slot_active_r[idx].fetch_add(1, Ordering::AcqRel);
+                            let list_guard = GpuHold {
+                                active: slot_active_r[idx].clone(),
+                                _busy: busy.clone(),
+                            };
+                            push_pending(
+                                pending,
+                                CopiedEntry {
+                                    id,
+                                    target: if (t + i) % 5 == 0 { 0xBEEF } else { 0xABCD },
+                                    raw: res,
+                                    resource: res,
+                                    busy,
+                                },
+                            );
+                            Some(list_guard)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(list_guard) = picked {
+                        let _ = tx_gpu_r.send(list_guard);
+                        let _ = tx_sub_r.send(id);
+                    }
+                    if i % 7 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+        }
+
+        for r in recorders {
+            r.join().expect("recorder finished");
+        }
+        drop(tx_sub);
+        submitter.join().expect("submitter finished");
+        stop_pres.store(true, Ordering::Release);
+        presenter.join().expect("presenter finished");
+        drop(tx_gpu);
+        gpu_reaper.join().expect("gpu reaper finished");
+
+        let mut p = lock(&pool);
+        p.pending.clear();
+        p.submitted.clear();
+        for idx in 0..4 {
+            assert_eq!(slot_active[idx].load(Ordering::Acquire), 0);
+            assert_eq!(Arc::strong_count(&p.slots[idx].busy), 1);
+        }
+    }
 }
