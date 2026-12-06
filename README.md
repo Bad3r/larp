@@ -26,7 +26,6 @@ developer or publisher.
 |---|---|
 | **[Releases — Which One Do I Download?](docs/releases.md)** | Stable vs AMD channels, FULL vs UPDATE zips, updating without recompiling shaders, verifying SHA-256 |
 | **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher |
-| **[Running on Linux (Proton / Wine)](docs/linux.md)** | `cargo-xwin` cross-compile, Nix/`devenv`/`direnv`, guided `linux/setup.sh`, network isolation, AMD RADV `patches/`, Sony `hidraw` & DualSense speaker |
 | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC action-game keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
@@ -119,9 +118,6 @@ Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver ver
 - **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR`), adaptive triggers (`LARP_DS_TRIGGERS=1`), and PlayStation / PC keycap prompts (`LARP_PROMPTS=auto|playstation|keys|xbox`).
 - **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`.
 - **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
-- **Self-Contained Linux / Proton Support (`linux/`, Nix / `devenv` / `direnv`, `patches/`)** — cross-compile `larp.exe` via `cargo-xwin`, guided interactive `linux/setup.sh` (opt-in SHA-256-pinned NuGet `d3dcompiler_47.dll` and `NVIDIA/DLSS` `nvngx_dlss.dll`), isolated network namespace launcher (`unshare`), `LARP_*` allowlist, diagnostics, and AMD RADV `vkd3d-proton` patches.
-- **Phone-Camera Copy-Back (`LARP_PHONE_PHOTO_BACK`)** — reads back `960x536` linear `R8G8B8A8_UNORM` render targets so saved Gallery and SMS photos are not black.
-- **Linux/Wine Sony Direct-HID Stack, USB Haptics & DualSense Speaker** (`LARP_SONY_PAD`, `LARP_HAPTICS_GAIN_DB`, `LARP_SPEAKER`, `LARP_SPEAKER_GAIN_DB` in `F10`), plus **PS5 Icon Overrides** (`LARP_DUALSENSE_ICONS_PATH`) and Wine netns controller-hotplug warning.
 
 ---
 
@@ -138,21 +134,6 @@ cargo build --release -p larp
 
 See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
 
-## Running on Linux (Proton / Wine)
-
-`larp` cross-compiles on Linux via `cargo-xwin` and runs under Proton (`umu-run`
-+ `vkd3d-proton`). Users supply their own game files, Proton install, and
-optional GPU upscaler DLLs. Run the standalone scripts below (interactive guided
-setup prompts for config, Proton prefix, `d3dcompiler_47.dll`, and NVIDIA DLSS),
-and see [docs/linux.md](docs/linux.md) for package lists, optional Nix /
-`devenv` / `direnv` setup, and troubleshooting:
-
-```bash
-./linux/build.sh --install-toolchain
-./linux/setup.sh
-./linux/run.sh
-```
-
 ---
 
 ## Credits, Contributors & License
@@ -161,7 +142,6 @@ and see [docs/linux.md](docs/linux.md) for package lists, optional Nix /
 - **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
-- **Radicle `larp-linux`** (`GPL-3.0-or-later`) for Sony `hidraw` USB haptics and DualSense speaker routing, phone-camera copy-back, PS5 icon overrides, netns hotplug warning, and AMD RADV `vkd3d-proton` patches.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
 
 ### Community Contributors & Maintainers
