@@ -77,6 +77,11 @@ larp_load_config() {
       WINEPREFIX PROTONPATH GAMEID \
       PRESSURE_VESSEL_FILESYSTEMS_RW \
       D3DCOMPILER_47 D3DCOMPILER_ACCEPT_LICENSE D3DCOMPILER_VERSION D3DCOMPILER_SHA256 D3DCOMPILER_URL \
+      VCREDIST_ACCEPT_LICENSE VCREDIST_VERSION VCREDIST_SHA256 VCREDIST_URL VCREDIST_DIR \
+      DXIL_ACCEPT_LICENSE DXIL_DLL \
+      DBGHELP_ACCEPT_LICENSE DBGENG_VERSION DBGENG_SHA256 DBGENG_URL DBGHELP_DLL \
+      PIX_ACCEPT_LICENSE PIX_VERSION PIX_SHA256 PIX_URL PIX_DIR \
+      DEBUG_DLLS_ACCEPT_LICENSE \
       DLSS_ACCEPT_LICENSE DLSS_VERSION DLSS_SHA256 DLSS_URL DLSS_BASE_URL DLSSG_SHA256 DLSSD_SHA256 \
       SDL_JOYSTICK_DISABLE_UDEV VKD3D_CONFIG VKD3D_FORCE_WAVE32 GLIBC_TUNABLES DISABLE_LSFGVK WINEDLLOVERRIDES \
       SONY_PAD DUALSENSE_RUMBLE RUMBLE_GAIN HAPTICS_GAIN_DB HAPTICS_LOG \
@@ -266,10 +271,134 @@ larp_install_if_changed() {
   return 1
 }
 
-larp_has_native_d3dcompiler() {
+larp_has_native_sys32_dll() {
   local dll
-  dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
+  dll="$(larp_wine_system32_dir)/$1"
   larp_is_pe64 "$dll" && ! larp_is_wine_builtin "$dll"
+}
+
+larp_has_native_d3dcompiler() {
+  larp_has_native_sys32_dll d3dcompiler_47.dll
+}
+
+larp_vcredist_dlls() {
+  printf '%s\n' \
+    vcruntime140.dll \
+    vcruntime140_1.dll \
+    msvcp140.dll \
+    msvcp140_1.dll \
+    msvcp140_2.dll \
+    msvcp140_atomic_wait.dll \
+    msvcp140_codecvt_ids.dll \
+    concrt140.dll \
+    vcomp140.dll \
+    vccorlib140.dll
+}
+
+larp_has_native_vcredist() {
+  local dll
+  while IFS= read -r dll; do
+    larp_has_native_sys32_dll "$dll" || return 1
+  done < <(larp_vcredist_dlls)
+}
+
+larp_upsert_wine_dll_override() {
+  local reg_file="$1" dll_base="$2" mode="$3" tmp
+  [[ -f "$reg_file" ]] || return 1
+  tmp="$(mktemp "${reg_file}.tmp.XXXXXX")"
+  if command -v python3 >/dev/null 2>&1; then
+    if python3 - "$reg_file" "$dll_base" "$mode" "$tmp" <<'PY'
+import sys
+
+reg_path, dll_base, mode, tmp_path = sys.argv[1:5]
+raw = open(reg_path, "rb").read()
+nl = "\r\n" if b"\r\n" in raw else "\n"
+lines = raw.decode("utf-8", errors="surrogateescape").splitlines()
+target = f'"{dll_base}"="{mode}"'
+prefix = f'"{dll_base}"='
+out = []
+in_sec = False
+found_sec = False
+written = False
+
+for line in lines:
+    if line.startswith("[Software\\\\Wine\\\\DllOverrides]"):
+        in_sec = True
+        found_sec = True
+        out.append(line)
+        continue
+    if in_sec and line.startswith("["):
+        if not written:
+            out.append(target)
+            written = True
+        in_sec = False
+    if in_sec:
+        if line.startswith(prefix):
+            if not written:
+                out.append(target)
+                written = True
+            continue
+        if not written and line.startswith('"') and line > prefix:
+            out.append(target)
+            written = True
+    out.append(line)
+
+if in_sec and not written:
+    out.append(target)
+    written = True
+
+if not found_sec:
+    if out and out[-1] != "":
+        out.append("")
+    out.append("[Software\\\\Wine\\\\DllOverrides]")
+    out.append(target)
+
+open(tmp_path, "wb").write((nl.join(out) + nl).encode("utf-8", errors="surrogateescape"))
+PY
+    then
+      chmod 0644 "$tmp" 2>/dev/null || true
+      mv -fT "$tmp" "$reg_file"
+      return 0
+    fi
+    rm -f "$tmp"
+    return 1
+  fi
+
+  if awk -v key="$dll_base" -v mode="$mode" '
+    BEGIN {
+      in_sec = 0; found_sec = 0; written = 0;
+      target = "\"" key "\"=\"" mode "\"";
+      prefix = "\"" key "\"=";
+    }
+    /^\x5bSoftware\\\\Wine\\\\DllOverrides\x5d/ {
+      in_sec = 1; found_sec = 1; print; next;
+    }
+    in_sec && /^\x5b/ {
+      if (!written) { print target; written = 1; }
+      in_sec = 0;
+    }
+    in_sec {
+      if (index($0, prefix) == 1) {
+        if (!written) { print target; written = 1; }
+        next;
+      }
+    }
+    { print }
+    END {
+      if (in_sec && !written) { print target; }
+      else if (!found_sec) {
+        print "";
+        print "[Software\\\\Wine\\\\DllOverrides]";
+        print target;
+      }
+    }
+  ' "$reg_file" > "$tmp"; then
+    chmod 0644 "$tmp" 2>/dev/null || true
+    mv -fT "$tmp" "$reg_file"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
 }
 
 larp_find_nvidia_wine_dir() {
