@@ -489,13 +489,13 @@ case "$GPU_VENDOR" in
       printf 'error: incomplete %s (need both 64-bit d3d12.dll and d3d12core.dll).\n' "$LOCAL_VKD3D_CUSTOM_DIR" >&2
       exit 1
     else
-      VKD3D_PROTON_WARNING="warning: no patched vkd3d-proton in $LOCAL_VKD3D_CUSTOM_DIR. On an AMD GPU, Proton's own build leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Build vkd3d-proton with the patches in patches/ and put its d3d12.dll and d3d12core.dll there (see docs/linux.md)."
+      VKD3D_PROTON_WARNING="warning: no patched vkd3d-proton in $LOCAL_VKD3D_CUSTOM_DIR. On an AMD GPU, Proton's own build leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Build vkd3d-proton with the patches in patches/ and put its d3d12.dll and d3d12core.dll there (see docs/linux/gpu.md)."
       printf '%s\n' "$VKD3D_PROTON_WARNING" >&2
     fi
 
     # The workaround stays off: only testers' reports say a card needs it.
     if [[ -z "${LARP_RT_COPY_SRV:-}" ]] && larp_has_rdna2_gpu; then
-      RDNA2_NOTE="note: this is an AMD RDNA 2 GPU. If ray tracing looks wrong, start with RT_COPY_SRV=1, an experimental workaround for these cards under RADV (see docs/linux.md). RT_COPY_SRV=0 hides this note."
+      RDNA2_NOTE="note: this is an AMD RDNA 2 GPU. If ray tracing looks wrong, start with RT_COPY_SRV=1, an experimental workaround for these cards under RADV (see docs/linux/gpu.md). RT_COPY_SRV=0 hides this note."
       printf '%s\n' "$RDNA2_NOTE" >&2
     fi
 
