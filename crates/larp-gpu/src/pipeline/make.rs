@@ -1319,13 +1319,14 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let bytes = super::created::container_bytes();
+        let (bytes, shaders_bytes, containers_complete) = super::created::container_bytes_checked();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let list_bytes = super::created::list_bytes();
+        let list_len = list_bytes.len() as u64;
         let mut states = super::created::GraphicsStates::default();
-        let with_variant = super::created::quads();
+        let (with_variant, quads_complete) = super::created::quads_checked();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        super::created::visit_listed(&list_bytes, |listed| {
+        let list_complete = super::created::visit_listed_checked(&list_bytes, |listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders()
                 .iter()
@@ -1344,25 +1345,35 @@ fn listed() {
                 variants += 1;
             }
         });
+        let world_reached =
+            super::created::world_reached_for_snapshot(list_len, shaders_bytes, !with_variant.is_empty());
+        let replay_complete =
+            list_complete && containers_complete && quads_complete && without_shader == 0 && world_reached;
+        LISTED_COMPLETE.store(replay_complete, Ordering::Release);
         tracing::info!(
             listed = queued + without_shader,
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
+            replay_complete,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_COMPLETE.store(false, Ordering::Release);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+/// Whether [`listed`] replayed an intact, world-populated creation list with
+/// no missing shader containers (the trust gate for `super::cache_gc`).
+static LISTED_COMPLETE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -1412,6 +1423,10 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
+    // The title's second batch is now created and made: queue a background save
+    // on the blobs writer thread that publishes the world-reached marker only
+    // after the save succeeds (no synchronous disk I/O on the title thread).
+    super::blobs::mark_world_reached();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1482,9 +1497,10 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    super::cache_gc::warmup_finished(LISTED_COMPLETE.load(Ordering::Acquire));
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
@@ -2032,7 +2048,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// hold at the menu is short. `LARP_PRELOAD_FLUSH_S` (default 120): how long
 /// it waits at most for the blob writer before leaving.
 fn preload_done(made: u64) {
-    super::blobs::save_created();
+    let _ = super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
     let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
     let began = Instant::now();
