@@ -1,8 +1,17 @@
 { pkgs, ... }:
-let
-  toolchainChannel = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
-in
 {
+  # rust-overlay builds the toolchain rust-toolchain.toml names, Windows MSVC
+  # target included, into the Nix store, and devenv roots it under .devenv/gc.
+  # A rustup toolchain instead carries store paths that nothing roots, and its
+  # linker breaks once garbage collection deletes them.
+  languages.rust = {
+    enable = true;
+    toolchainFile = ./rust-toolchain.toml;
+    # The wrapped clang this adds would shadow clang-unwrapped below, whose
+    # clang-cl must not see Linux glibc headers.
+    clangLinker.enable = false;
+  };
+
   packages = [
     pkgs.stdenv.cc
     pkgs.cargo-xwin
@@ -44,8 +53,4 @@ in
       '';
     };
   };
-
-  enterShell = ''
-    export RUSTUP_TOOLCHAIN="''${RUSTUP_TOOLCHAIN:-${toolchainChannel}}"
-  '';
 }
