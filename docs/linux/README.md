@@ -19,7 +19,7 @@
 ## Self-Contained Linux Support Highlights
 
 - **Cross-compilation (`linux/build.sh`):** Builds `larp.exe` (`x86_64-pc-windows-msvc`) via `cargo-xwin` and compiles the `85` `.hlsl` replacement shaders into `.dxil` under `target/shader-replace/`.
-- **Guided & Scripted Setup (`linux/setup.sh`):** Configures `~/.config/larp/linux.env`, initializes the Proton prefix outside the repo (`.larp-root`), and installs opt-in SHA-256-pinned Microsoft and NVIDIA DLLs (see [dll.md](dll.md)).
+- **Guided & Scripted Setup (`linux/setup.sh`):** Configures `~/.config/larp/linux.env`, initializes the Proton prefix outside the repo (`.larp-root`), and installs opt-in SHA-256-pinned Microsoft, NVIDIA, and AMD DLLs (see [dll.md](dll.md)).
 - **Isolated Runtime (`linux/run.sh`):** Runs `umu-run` inside `unshare --user --map-current-user --net`, validates `LARP_*` against an allowlist, configures GPU defaults, and captures timestamped logs.
 - **Phone-Camera Copy-Back (`LARP_PHONE_PHOTO_BACK`):** Reads back `960x536` linear `R8G8B8A8_UNORM` render targets so saved Gallery and SMS photos are not black.
 - **Sony Direct-HID Stack, USB Haptics & Speaker:** Native DualSense/DS4 support via `Z:\dev\hidrawN` with adaptive triggers, 4-channel USB audio haptics, internal controller speaker routing, and PS5 icon overrides (see [controls-and-input.md](controls-and-input.md)).
@@ -66,7 +66,7 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
 2. **Run the guided interactive setup:**
 
-   Run `linux/setup.sh` in a terminal to walk through configuring `~/.config/larp/linux.env`, initializing the Proton prefix, reviewing and accepting or skipping native `d3dcompiler_47.dll`, native VC++ 2015–2022 DLLs, optional debugging DLLs (`dxil.dll`, `dbghelp.dll`, PIX), and `nvngx_dlss*.dll`, or providing local paths:
+   Run `linux/setup.sh` in a terminal to walk through configuring `~/.config/larp/linux.env`, initializing the Proton prefix, reviewing and accepting or skipping native `d3dcompiler_47.dll`, native VC++ 2015–2022 DLLs, optional debugging DLLs (`dxil.dll`, `dbghelp.dll`, PIX), `nvngx_dlss*.dll`, the AMD FSR DLLs, and NVIDIA Streamline, or providing local paths:
 
    ```bash
    ./linux/setup.sh
@@ -75,7 +75,7 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
    For unattended or scripted setup, pass `--non-interactive` with explicit license opt-ins or local paths (see [dll.md](dll.md) for all license URLs and flags):
 
    ```bash
-   D3DCOMPILER_ACCEPT_LICENSE=1 VCREDIST_ACCEPT_LICENSE=1 DLSS_ACCEPT_LICENSE=1 ./linux/setup.sh --non-interactive
+   D3DCOMPILER_ACCEPT_LICENSE=1 VCREDIST_ACCEPT_LICENSE=1 DLSS_ACCEPT_LICENSE=1 FSR_ACCEPT_LICENSE=1 ./linux/setup.sh --non-interactive
    # Add optional debugging DLLs (dxil.dll, dbghelp.dll, PIX):
    DEBUG_DLLS_ACCEPT_LICENSE=1 ./linux/setup.sh --non-interactive
    ```
@@ -116,7 +116,7 @@ Once configured, you can start the game simply with:
 | Script | Key Flags | Purpose |
 |---|---|---|
 | [`linux/build.sh`](../../linux/build.sh) | `--install-toolchain`, `--check-deps`, `--diag`, `--tracy` | Cross-compiles `larp.exe` (`x86_64-pc-windows-msvc`) and compiles `85` `.dxil` replacement shaders. |
-| [`linux/setup.sh`](../../linux/setup.sh) | `--check`, `--non-interactive`, `--accept-d3dcompiler-license`, `--accept-vcredist-license`, `--accept-dlss-license`, `--accept-dxil-license`, `--accept-dbghelp-license`, `--accept-pix-license`, `--accept-debug-licenses`, `--d3dcompiler <path>`, `--vcredist-dir <dir>`, `--dlss-dir <dir>`, `--dxil <path>`, `--dbghelp <path>`, `--pix-dir <dir>`, `--skip-*`, `--force-*` | Walks through `~/.config/larp/linux.env`, initializes the Proton prefix, and installs opt-in `d3dcompiler_47.dll`, VC++ 2015–2022 DLLs, debugging DLLs, and NVIDIA DLSS DLLs. |
+| [`linux/setup.sh`](../../linux/setup.sh) | `--check`, `--non-interactive`, `--accept-d3dcompiler-license`, `--accept-vcredist-license`, `--accept-dlss-license`, `--accept-fsr-license`, `--accept-streamline-license`, `--accept-dxil-license`, `--accept-dbghelp-license`, `--accept-pix-license`, `--accept-debug-licenses`, `--d3dcompiler <path>`, `--vcredist-dir <dir>`, `--dlss-dir <dir>`, `--dxil <path>`, `--dbghelp <path>`, `--pix-dir <dir>`, `--skip-*`, `--force-*` | Walks through `~/.config/larp/linux.env`, initializes the Proton prefix, and installs opt-in `d3dcompiler_47.dll`, VC++ 2015–2022 DLLs, debugging DLLs, NVIDIA DLSS DLLs, AMD FSR DLLs, and NVIDIA Streamline. |
 | [`linux/run.sh`](../../linux/run.sh) | `--dry-run`, `--print-env`, `--setup`, `--rebuild`, `--no-netns`, `--no-tail`, `--gpu auto\|nvidia\|amd`, `--profile release\|diag\|tracy`, `-- <larp args>` | Launches `larp.exe` under `umu-run` with isolated netns, GPU defaults, and failure diagnostics. |
 
 ### Which build runs
