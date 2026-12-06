@@ -299,9 +299,15 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         }
     };
     memory("right before the upscaler's FidelityFX context is made");
-    // SAFETY: the runtime's call with a chain of our descriptions, alive
-    // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    // The runtime may make its pipelines here: the watchdog is fed.
+    let result = {
+        let _fed = crate::pipeline::Feeding::new();
+        // AMD's runtime keeps its INT8 model (`ffx::WithoutFp8Emulation`).
+        let _int8 = (library == ffx::Library::Amd).then(ffx::WithoutFp8Emulation::new);
+        // SAFETY: the runtime's call with a chain of our descriptions,
+        // alive for the call.
+        unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) }
+    };
     memory("right after the upscaler's FidelityFX context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
@@ -439,6 +445,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            // The runtime makes its pipelines at the first dispatch: the
+            // watchdog is fed.
+            let _fed = crate::pipeline::Feeding::new();
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
