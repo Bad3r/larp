@@ -695,7 +695,10 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
         }
-        let host = host()?;
+        let Some(host) = host() else {
+            super::cache_gc::note_host_failure();
+            return None;
+        };
         // The adapter does not change for the process: ask DXGI once, not
         // once per pipeline.
         static IS_AMD: OnceLock<bool> = OnceLock::new();
@@ -851,6 +854,7 @@ impl HostPipeline {
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
+                super::cache_gc::note_host_failure();
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
