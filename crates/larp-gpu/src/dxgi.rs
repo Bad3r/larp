@@ -219,8 +219,33 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
+/// Whether the console's mode is reported at 120 Hz instead of 60 Hz.
+static REFRESH_120: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reports the console's mode at 120 Hz, as a Series X on a 120 Hz television,
+/// before the title queries DXGI modes. Needed for a 40 fps cap: on a 60 Hz
+/// mode the title asks for 16.667 ms frame intervals, which cannot make 25 ms
+/// frames, so frames run faster than the cap while the game clock still steps
+/// at least 25 ms a frame (the game runs fast). At 120 Hz a 40 fps frame is
+/// three 8.333 ms intervals.
+pub fn set_report_120hz(on: bool) {
+    REFRESH_120.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// The refresh rate of the reported mode, in Hz.
+fn display_refresh() -> u32 {
+    static RATE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| {
+        let rate = if REFRESH_120.load(std::sync::atomic::Ordering::Acquire) { 120 } else { 60 };
+        tracing::info!(refresh = rate, "display: the refresh rate reported to the title");
+        rate
+    })
+}
+
 /// Report the native mode selected at startup. Other profiles keep the
-/// console's default 4K display. The title enumerates one mode at 60 Hz.
+/// console's default 4K display. The title enumerates one mode at 60 Hz, or
+/// 120 Hz for a 40 fps cap (`set_report_120hz`; the title looks for a 120 Hz
+/// one to allow 120 Hz frame intervals).
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -244,7 +269,7 @@ extern "system" fn modes(
     let mode = Mode {
         width,
         height,
-        refresh: [60, 1],
+        refresh: [display_refresh(), 1],
         format: 0,
         scanlines: 1, // progressive
         scaling: 0,
