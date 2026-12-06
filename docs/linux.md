@@ -22,11 +22,7 @@ Runtime caches, saves, logs, and the Proton prefix are always kept outside the r
 
 ### Nix / NixOS (`devenv`, `direnv`, or `nix develop`)
 
-The included [devenv.nix](../devenv.nix), [devenv.yaml](../devenv.yaml), [.envrc](../.envrc), and [flake.nix](../flake.nix) provide every non-Rust build and runtime dependency (`cargo-xwin`, unwrapped `clang-cl`, `lld-link`, `dxc`, `umu-run`, `unzip`, `util-linux`, `curl`, `shellcheck`). You only need `rustup` with the toolchain from [rust-toolchain.toml](../rust-toolchain.toml) and `x86_64-pc-windows-msvc`:
-
-```bash
-rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
-```
+The included [devenv.nix](../devenv.nix), [devenv.yaml](../devenv.yaml), [.envrc](../.envrc), and [flake.nix](../flake.nix) provide every build and runtime dependency (`cargo-xwin`, unwrapped `clang-cl`, `lld-link`, `dxc`, `umu-run`, `unzip`, `util-linux`, `curl`, `shellcheck`). They also provide the Rust toolchain that [rust-toolchain.toml](../rust-toolchain.toml) names, with the `x86_64-pc-windows-msvc` target, built through [rust-overlay](https://github.com/oxalica/rust-overlay) into the Nix store. No `rustup` is needed inside these shells. A rustup toolchain on NixOS stores Nix paths that garbage collection can delete, which breaks its linker.
 
 Choose whichever workflow you prefer:
 
