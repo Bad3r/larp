@@ -154,6 +154,9 @@ mod on {
     pub(super) fn wrote(at: usize, object: Option<&ID3D12Resource>, by: &'static str) {
         let frame = crate::frame::current();
         let raw = object.map_or(0, |o| o.as_raw() as usize);
+        if raw != 0 {
+            crate::host::note_shown(raw, by);
+        }
         let first = {
             let mut guard = record();
             let r = guard.get_or_insert_with(Default::default);
