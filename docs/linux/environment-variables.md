@@ -21,6 +21,8 @@ Set these in `~/.config/larp/linux.env` or in your shell environment. Unrecogniz
 | `VCREDIST_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in extraction of the 10 native x64 VC++ 2015–2022 DLLs from `VC_redist.x64.exe`. |
 | `VCREDIST_DIR` | unset | Directory containing user-supplied native x64 VC++ 2015–2022 DLLs. |
 | `DLSS_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in download of x64 `nvngx_dlss.dll`, `nvngx_dlssg.dll`, and `nvngx_dlssd.dll` (`NVIDIA/DLSS` `v310.9.16`). |
+| `FSR_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in download of the x64 AMD FidelityFX SDK `v2.4.0` FSR DLLs into `$LARP_LINUX_DATA/fsr`. |
+| `STREAMLINE_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in download of NVIDIA Streamline `v2.14.16` into `$LARP_LINUX_DATA/streamline` (NVIDIA GPUs only). |
 | `LARP_DLSS_SOURCE_DIR` | unset | Directory containing a user-supplied x64 `nvngx_dlss.dll`. |
 | `DXIL_ACCEPT_LICENSE` | `0` | Set `1` for unattended opt-in extraction of `dxil.dll` from `Microsoft.Windows.SDK.CPP` (also enabled when `D3DCOMPILER_ACCEPT_LICENSE=1`). |
 | `DXIL_DLL` | unset | Path to a user-supplied native x64 `dxil.dll`. |
