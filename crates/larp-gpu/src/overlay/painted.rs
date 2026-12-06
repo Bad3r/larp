@@ -128,7 +128,7 @@ impl Recorder {
             screen_fps: if times > 1 && streamline {
                 title * f64::from(times)
             } else if times > 1 {
-                screen
+                super::perf::shown_present_rate(screen, times)
             } else {
                 title
             },

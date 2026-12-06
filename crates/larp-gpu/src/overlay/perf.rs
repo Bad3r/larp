@@ -153,6 +153,12 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     }
 }
 
+/// Adjust the recorded present rate when AMD's swap chain presents the generated frames.
+pub(super) fn shown_present_rate(rate: f64, each: u32) -> f64 {
+    let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
+    if amd { rate * f64::from(each) } else { rate }
+}
+
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
@@ -429,7 +435,8 @@ mod sampler {
             } else {
                 match (self.presents.front(), self.presents.back()) {
                     (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                        let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+                        Some(super::shown_present_rate(rate, each))
                     }
                     _ => None,
                 }
