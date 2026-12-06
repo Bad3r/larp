@@ -2505,7 +2505,7 @@ fn host_texture(
                 }
             }
             name(&t, !casts.is_empty());
-            crate::host::note_texture(what, &t);
+            crate::host::note_texture(if pooled.get() { "texture in the alias pool's heap" } else { what }, &t);
             Some((t, casts.into_boxed_slice()))
         }
         made => {
@@ -2705,6 +2705,8 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            #[cfg(feature = "diagnostics")]
+            crate::host::note_title_release(&host.texture, std::sync::Arc::strong_count(&host) - 1);
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);
