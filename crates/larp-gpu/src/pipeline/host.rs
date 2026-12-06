@@ -770,7 +770,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&desc.CS)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -791,6 +791,8 @@ impl HostPipeline {
                     return None;
                 }
             };
+            #[cfg(feature = "diagnostics")]
+            note_vkd3d_hashes(&shaders, &[desc.CS]);
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
@@ -833,17 +835,18 @@ impl HostPipeline {
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
+            let (ms, ps) = (code(0), code(1));
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&ms), &code_bytes(&ps)],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -853,6 +856,8 @@ impl HostPipeline {
                     return None;
                 }
             };
+            #[cfg(feature = "diagnostics")]
+            note_vkd3d_hashes(&shaders, &[ms, ps]);
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
@@ -972,6 +977,8 @@ impl HostPipeline {
                 return None;
             }
         };
+        #[cfg(feature = "diagnostics")]
+        note_vkd3d_hashes(&shaders, &[desc.VS, desc.PS, desc.GS]);
         tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::trace!(
@@ -1235,6 +1242,23 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+}
+
+/// Diagnostics (`LARP_NOTE_BUFFERS=1`): vkd3d-proton's hash of each stage
+/// of a pipeline made now (FNV-1 of its DXIL, as `crate::shader_replace`
+/// gives it), by which its breadcrumbs (`VKD3D_CONFIG=breadcrumbs`) name
+/// the programs a lost device's commands ran.
+#[cfg(feature = "diagnostics")]
+fn note_vkd3d_hashes(shaders: &dyn std::fmt::Debug, codes: &[D3D12_SHADER_BYTECODE]) {
+    if !crate::host::notes_on() {
+        return;
+    }
+    let hashes: Vec<String> = codes
+        .iter()
+        .filter(|c| !c.pShaderBytecode.is_null())
+        .map(|c| format!("{:016x}", crate::shader_replace::fnv1(&code_bytes(c))))
+        .collect();
+    tracing::debug!(?shaders, vkd3d = %hashes.join(" "), "host pipeline: vkd3d-proton's shader hashes");
 }
 
 /// The bytes of shader code (none for an absent stage).
