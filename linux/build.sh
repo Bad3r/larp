@@ -91,32 +91,37 @@ fi
 
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$TOOLCHAIN_DEFAULT}"
 
-if ! command -v rustup >/dev/null 2>&1; then
-  printf 'error: rustup is required to manage the %s Windows MSVC target.\n' "$RUSTUP_TOOLCHAIN" >&2
-  exit 1
-fi
-
-need_toolchain_install=0
-if ! rustup toolchain list 2>/dev/null | grep -qE "^${RUSTUP_TOOLCHAIN}(-| |$)"; then
-  need_toolchain_install=1
-elif ! rustup target list --installed --toolchain "$RUSTUP_TOOLCHAIN" 2>/dev/null | grep -qx 'x86_64-pc-windows-msvc'; then
-  need_toolchain_install=1
-fi
-
-if [[ "$need_toolchain_install" -eq 1 ]]; then
-  if [[ "$INSTALL_TOOLCHAIN" -eq 1 ]]; then
-    printf 'Installing Rust toolchain %s with target x86_64-pc-windows-msvc...\n' "$RUSTUP_TOOLCHAIN"
-    rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-pc-windows-msvc
-  else
-    printf 'error: Rust toolchain %s with target x86_64-pc-windows-msvc is not installed.\n' "$RUSTUP_TOOLCHAIN" >&2
-    printf 'Run: rustup toolchain install %s --profile minimal --target x86_64-pc-windows-msvc\n' "$RUSTUP_TOOLCHAIN" >&2
-    printf 'Or re-run with: %s --install-toolchain\n' "$SCRIPT_PATH" >&2
+# The Nix shells supply a toolchain that already has the MSVC target and no
+# rustup; under rustup this asks the selected toolchain without installing it.
+rust_sysroot="$(RUSTUP_AUTO_INSTALL=0 rustc --print sysroot 2>/dev/null || true)"
+if [[ -z "$rust_sysroot" || ! -d "$rust_sysroot/lib/rustlib/x86_64-pc-windows-msvc" ]]; then
+  if ! command -v rustup >/dev/null 2>&1; then
+    printf 'error: rustup is required to manage the %s Windows MSVC target.\n' "$RUSTUP_TOOLCHAIN" >&2
     exit 1
+  fi
+
+  need_toolchain_install=0
+  if ! rustup toolchain list 2>/dev/null | grep -qE "^${RUSTUP_TOOLCHAIN}(-| |$)"; then
+    need_toolchain_install=1
+  elif ! rustup target list --installed --toolchain "$RUSTUP_TOOLCHAIN" 2>/dev/null | grep -qx 'x86_64-pc-windows-msvc'; then
+    need_toolchain_install=1
+  fi
+
+  if [[ "$need_toolchain_install" -eq 1 ]]; then
+    if [[ "$INSTALL_TOOLCHAIN" -eq 1 ]]; then
+      printf 'Installing Rust toolchain %s with target x86_64-pc-windows-msvc...\n' "$RUSTUP_TOOLCHAIN"
+      rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-pc-windows-msvc
+    else
+      printf 'error: Rust toolchain %s with target x86_64-pc-windows-msvc is not installed.\n' "$RUSTUP_TOOLCHAIN" >&2
+      printf 'Run: rustup toolchain install %s --profile minimal --target x86_64-pc-windows-msvc\n' "$RUSTUP_TOOLCHAIN" >&2
+      printf 'Or re-run with: %s --install-toolchain\n' "$SCRIPT_PATH" >&2
+      exit 1
+    fi
   fi
 fi
 
 if [[ "$CHECK_DEPS" -eq 1 ]]; then
-  printf 'OK: cargo-xwin, clang-cl, lld-link, dxc, and Rust %s (x86_64-pc-windows-msvc) are ready.\n' "$RUSTUP_TOOLCHAIN"
+  printf 'OK: cargo-xwin, clang-cl, lld-link, dxc, and %s (x86_64-pc-windows-msvc) are ready.\n' "$(rustc -V)"
   exit 0
 fi
 
