@@ -403,6 +403,11 @@ larp_prepare_wine_path_var LARP_CONTROLS_INI file || true
 larp_prepare_wine_path_var LARP_SDL_PATH dir || true
 larp_prepare_wine_path_var LARP_DITTOSR_PATH dir || true
 larp_prepare_wine_path_var LARP_STREAMLINE_DIR dir || true
+# larp.exe makes this folder itself, but Pressure Vessel exposes only folders that exist.
+if [[ -n "${LARP_PIPELINE_CACHE_DIR:-}" && "$LARP_PIPELINE_CACHE_DIR" != [A-Za-z]:* ]]; then
+  mkdir -p -- "$LARP_PIPELINE_CACHE_DIR" || true
+fi
+larp_prepare_wine_path_var LARP_PIPELINE_CACHE_DIR dir || true
 
 dlss_symlinks=()
 # Which vkd3d-proton goes into the prefix; the log records it. Only the patched build
@@ -621,6 +626,7 @@ declare -A LARP_RUNTIME_ALLOWLIST=(
   [LARP_MAP_DRAG_SENS]=1
   [LARP_MAP_MOUSE]=1
   [LARP_MAP_WHEEL_INVERT]=1
+  [LARP_MEMORY_ORPHANS]=1
   [LARP_MESH_COUNTS]=1
   [LARP_MESH_EDGE_FLAGS]=1
   [LARP_MFG_UNLOCKER]=1
@@ -647,6 +653,8 @@ declare -A LARP_RUNTIME_ALLOWLIST=(
   [LARP_PAD_EFFECTS_LOG]=1
   [LARP_PERF_OVERLAY]=1
   [LARP_PHONE_PHOTO_BACK]=1
+  [LARP_PIPELINE_CACHE_DIR]=1
+  [LARP_PIPELINE_HOLD_PRIORITY]=1
   [LARP_PIPELINE_WAIT_MS]=1
   [LARP_PIX]=1
   [LARP_PRELOAD]=1
