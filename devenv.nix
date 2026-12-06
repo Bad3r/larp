@@ -23,6 +23,8 @@
     pkgs.directx-shader-compiler
     pkgs.umu-launcher
     pkgs.unzip
+    pkgs.cabextract
+    pkgs.msitools
     pkgs.util-linux
     pkgs.curl
     pkgs.shellcheck
