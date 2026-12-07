@@ -525,6 +525,25 @@ impl Hosted {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(shape: &Shape, sent: u64) -> Option<Arc<Hosted>> {
+        let desc = crate::resource::placed_host_desc(&shape.desc)?;
+        Some(Arc::new(Hosted {
+            desc,
+            title: shape.desc,
+            made: OnceLock::new(),
+            kind: NEW,
+            ready: AtomicBool::new(sent != 0),
+            sent: AtomicU64::new(sent),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: std::sync::atomic::AtomicU32::new(1),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        }))
+    }
+
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
@@ -1726,7 +1745,6 @@ struct Held {
     /// Submissions started and the frame when the hold began.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     started: u64,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     frame: u64,
     /// The drain is making it now ([`due`]).
     due: bool,
@@ -1771,6 +1789,10 @@ fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
 pub(crate) enum Hold {
     /// The slot keeps showing what it shows.
     Keep,
+    /// The host slot already contains the exact same texture and view
+    /// description; update `made` to `key` without rewriting the
+    /// shader-visible descriptor.
+    Unchanged,
     /// The slot is made from the record now, of what the registry had for
     /// it when that was decided ([`Found`]); with a texture of the registry
     /// to show, counted once it is made ([`slot_made`]).
@@ -1968,6 +1990,13 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
+    // Check before taking `REGISTRY` or `HELD`: `card_in_flight` locks `host::LINE`.
+    let live_race = crate::host::card_in_flight();
+    enum Decision<T> {
+        Missing(bool),
+        Unchanged,
+        Decided(T),
+    }
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
@@ -1985,7 +2014,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             if !released {
                 r.show(handle, view, &texture);
             }
-            return (texture, Err(released));
+            return (texture, Decision::Missing(released));
         };
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip handle the slot shows: the same texture
@@ -2008,6 +2037,19 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             Some(_) => SHOWED_OTHER,
         };
+        let same_view = texture.texture.is_ok()
+            && matches!(
+                showing,
+                Some((s, _))
+                    if !released
+                        && class == SHOWED_SAME
+                        && s.address == address
+                        && s.key == new_key
+                        && s.view == desc[..10]
+            );
+        if same_view {
+            return (texture, Decision::Unchanged);
+        }
         if released && showing.is_some() {
             add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
         }
@@ -2044,16 +2086,31 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let diag = ();
         // Held on what it shows (below), or made of `texture` and noted so.
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
-        let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
+        // Overwriting a live shader-visible descriptor heap slot while earlier
+        // GPU submissions are still executing violates D3D12/Vulkan and triggers
+        // INVALID_TIMESTAMP under vkd3d-proton descriptor QA. Defer live slot
+        // mutations until no prior submission is in flight.
+        let keep = (early.is_some() || live_race)
+            && matches!(
+                class,
+                SHOWED_SAME | SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING | SHOWED_OTHER
+            );
         if !keep {
             r.show(handle, view, &texture);
         }
-        (texture, Ok((new, class, early, keep, diag)))
+        (texture, Decision::Decided((new, class, early, keep, diag)))
     });
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
-        Ok(found) => found,
-        Err(released) => {
+        Decision::Decided(found) => found,
+        Decision::Unchanged => {
+            if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
+                HOLDING.fetch_sub(1, Relaxed);
+                h.given_up(GAVE_UP_REVERTED);
+            }
+            return Hold::Unchanged;
+        }
+        Decision::Missing(released) => {
             // No texture to show: the making reads null (and counts why),
             // unless the slot shows a released texture: then it keeps it,
             // as the console's slot names memory with nothing loaded yet,
@@ -2109,11 +2166,10 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
         HOLDING.fetch_sub(1, Relaxed);
         match class {
-            SHOWED_IN_PLACE | SHOWED_MOVED => h.flipped(),
+            SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_SAME => h.flipped(),
+            SHOWED_OTHER if h.due => h.flipped(),
             SHOWED_NOTHING if h.nothing => h.flipped(),
             SHOWED_NOTHING => h.given_up(GAVE_UP_NOTHING),
-            // (The same texture: a later record names what it waited for.)
-            SHOWED_SAME => h.flipped(),
             _ => h.given_up(GAVE_UP_OTHER),
         }
     }
@@ -2175,16 +2231,41 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 /// [`hold`] decides it from its record.
 pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
-    if HOLDING.load(Relaxed) > 0 {
-        let mut held = held();
-        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
-            |(&handle, h)| {
+    if HOLDING.load(Relaxed) == 0 || crate::host::card_in_flight() {
+        return due;
+    }
+    let mut held = held();
+    due.extend(
+        held.iter_mut()
+            .filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader())
+            .map(|(&handle, h)| {
                 h.due = true;
                 handle
-            },
-        ));
-    }
+            }),
+    );
     due
+}
+
+/// Frames a ready held slot may wait for a natural GPU idle window before
+/// `Host::submit_locked` settles in-flight work to flush descriptor updates.
+const HELD_SETTLE_FRAMES: u64 = 12;
+
+/// Whether any held slot's texture has already been submitted to the card
+/// (or left the registry) and has waited at least `HELD_SETTLE_FRAMES`
+/// frames for in-flight GPU work to finish.
+pub(crate) fn settle_needed() -> bool {
+    settle_needed_at(crate::frame::current())
+}
+
+fn settle_needed_at(frame: u64) -> bool {
+    if HOLDING.load(Relaxed) == 0 {
+        return false;
+    }
+    let held = held();
+    held.values().any(|h| {
+        (h.hosted.left.load(Relaxed) || h.hosted.sent.load(Relaxed) != 0)
+            && frame.saturating_sub(h.frame) >= HELD_SETTLE_FRAMES
+    })
 }
 
 /// Slots that show a texture whose memory the title released: the
@@ -2221,10 +2302,13 @@ pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
 /// until `crate::slotfree` gives it back ([`slot_returning`] makes it); one
 /// made from a record since is not among them.
 pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
-    if LINGERING.load(Relaxed) == 0 {
+    lingered_at(finished, crate::frame::current())
+}
+
+fn lingered_at(finished: u64, frame: u64) -> Vec<(u64, Arc<Hosted>)> {
+    if LINGERING.load(Relaxed) == 0 || crate::host::card_in_flight() {
         return Vec::new();
     }
-    let frame = crate::frame::current();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -4906,5 +4990,238 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Cleanup {
+        prev_subs: (u64, u64),
+        addr: u64,
+        handle: u64,
+    }
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if held().remove(&self.handle).is_some() {
+                HOLDING.fetch_sub(1, Relaxed);
+            }
+            let removed_linger = {
+                let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+                let before = all.len();
+                all.retain(|(_, _, h, _)| *h != self.handle);
+                before - all.len()
+            };
+            if removed_linger > 0 {
+                LINGERING.fetch_sub(removed_linger as u64, Relaxed);
+            }
+            with_registry(|r| {
+                r.remove_entry(self.addr);
+                r.forget_slot(self.handle);
+                r.written.remove(&self.handle);
+            });
+            crate::host::set_test_submissions(self.prev_subs.0, self.prev_subs.1);
+        }
+    }
+
+    fn test_resource_key() -> [u32; 14] {
+        let mut res = [0u32; 14];
+        res[0] = 3; // Texture2D
+        res[4] = 256; // width lo
+        res[6] = 256; // height
+        res[7] = (4 << 16) | 1; // 4 mips, 1 array slice
+        res[8] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        res[9] = 1; // sample count
+        crate::resource::placed_desc_key(&res)
+    }
+
+    fn test_view(res: [u32; 14], addr: u64, mip: u32) -> View {
+        let mut d = [0u32; 16];
+        d[0] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        d[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+        d[2] = 0x1688; // default component mapping
+        d[4] = mip;
+        d[5] = 4u32.saturating_sub(mip).max(1);
+        d[10] = addr as u32;
+        d[11] = (addr >> 32) as u32;
+        View::Placed(false, res, d)
+    }
+
+    fn test_shape(key: &[u32; 14], first: u32) -> Arc<Shape> {
+        handle_shape(key, first).expect("valid test shape")
+    }
+
+    fn test_entry(key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) -> Entry {
+        Entry {
+            key,
+            first,
+            serial: 1,
+            kind: NEW,
+            shape,
+            hosted,
+            hash: None,
+            frame: 1,
+            #[cfg(feature = "diagnostics")]
+            chain: [0; crate::writers::DEPTH],
+        }
+    }
+
+    #[test]
+    fn due_and_hold_defer_live_slot_writes_while_card_is_in_flight() {
+        const ADDR: u64 = 0xFFFF_8000_0010_0000;
+        const HANDLE: u64 = 0xFFFF_8000_0020_0000;
+
+        let _lock = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_subs = crate::host::set_test_submissions(6, 4);
+        let _cleanup = Cleanup { prev_subs, addr: ADDR, handle: HANDLE };
+
+        let key = test_resource_key();
+        let shape = test_shape(&key, 0);
+        let hosted = Hosted::for_test(&shape, 5).expect("test hosted");
+        with_registry(|r| {
+            r.entries.insert(ADDR, test_entry(key, 0, shape.clone(), hosted.clone()));
+        });
+
+        let view = test_view(key, ADDR, 0);
+        assert!(matches!(hold(HANDLE, 100, &view, false), Hold::Keep));
+        assert!(held().contains_key(&HANDLE));
+
+        // Submission 5 is still in flight (`finished + 1 < started` -> true): `due()` must stay empty.
+        assert!(crate::host::with_test_preparing(due).is_empty());
+
+        // Once submission 5 finishes (`finished == 5`, `started == 6`), a preparing submission can flip it.
+        crate::host::set_test_submissions(6, 5);
+        assert_eq!(crate::host::with_test_preparing(due), vec![HANDLE]);
+        assert!(matches!(
+            crate::host::with_test_preparing(|| hold(HANDLE, 100, &view, false)),
+            Hold::Make(Some(_), _)
+        ));
+        assert!(!held().contains_key(&HANDLE));
+    }
+
+    #[test]
+    fn showed_same_skips_identical_view_and_holds_changed_view_in_flight() {
+        const ADDR: u64 = 0xFFFF_8000_0011_0000;
+        const HANDLE: u64 = 0xFFFF_8000_0021_0000;
+
+        let _lock = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_subs = crate::host::set_test_submissions(6, 4);
+        let _cleanup = Cleanup { prev_subs, addr: ADDR, handle: HANDLE };
+
+        let key = test_resource_key();
+        let shape = test_shape(&key, 1);
+        let hosted = Hosted::for_test(&shape, 5).expect("test hosted");
+        let view_mip1 = test_view(key, ADDR, 1);
+        let initial = with_registry(|r| {
+            r.entries.insert(ADDR, test_entry(key, 1, shape.clone(), hosted.clone()));
+            let found = find(r, &view_mip1);
+            r.show(HANDLE, &view_mip1, &found);
+            found
+        });
+        assert!(initial.texture.is_ok());
+
+        // Identical texture + view description skips descriptor rewrite even while GPU is in flight.
+        assert!(matches!(hold(HANDLE, 200, &view_mip1, false), Hold::Unchanged));
+        assert!(!held().contains_key(&HANDLE));
+
+        // Changing the view description against the same live texture is deferred until GPU is idle.
+        let view_mip0 = test_view(key, ADDR, 0);
+        assert!(matches!(hold(HANDLE, 201, &view_mip0, false), Hold::Keep));
+        assert!(held().contains_key(&HANDLE));
+
+        crate::host::set_test_submissions(6, 6);
+        assert_eq!(due(), vec![HANDLE]);
+        assert!(matches!(hold(HANDLE, 201, &view_mip0, false), Hold::Make(Some(_), _)));
+        assert!(!held().contains_key(&HANDLE));
+        with_registry(|r| {
+            assert_eq!(r.by_handle.get(&HANDLE).map(|s| s.view[4]), Some(0));
+        });
+    }
+
+    #[test]
+    fn settle_needed_waits_for_sent_or_left_and_frame_threshold() {
+        const ADDR: u64 = 0xFFFF_8000_0012_0000;
+        const HANDLE: u64 = 0xFFFF_8000_0022_0000;
+
+        let _lock = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_subs = crate::host::set_test_submissions(6, 4);
+        let _cleanup = Cleanup { prev_subs, addr: ADDR, handle: HANDLE };
+
+        let key = test_resource_key();
+        let shape = test_shape(&key, 0);
+        let hosted = Hosted::for_test(&shape, 0).expect("test hosted");
+        held().insert(
+            HANDLE,
+            Held {
+                key: 300,
+                hosted: hosted.clone(),
+                started: 6,
+                frame: 10,
+                due: false,
+                nothing: false,
+            },
+        );
+        HOLDING.fetch_add(1, Relaxed);
+
+        // Neither sent nor left: never requests a settle regardless of age.
+        assert!(!settle_needed_at(10));
+        assert!(!settle_needed_at(10 + HELD_SETTLE_FRAMES + 3));
+
+        // Once sent, must wait until `HELD_SETTLE_FRAMES` have elapsed.
+        hosted.set_sent(5);
+        assert!(!settle_needed_at(10 + HELD_SETTLE_FRAMES - 1));
+        assert!(settle_needed_at(10 + HELD_SETTLE_FRAMES));
+
+        // Leaving the registry also qualifies once the frame threshold is reached.
+        let hosted_left = Hosted::for_test(&shape, 0).expect("test hosted");
+        hosted_left.leave();
+        if let Some(h) = held().get_mut(&HANDLE) {
+            h.hosted = hosted_left;
+        }
+        assert!(!settle_needed_at(10 + HELD_SETTLE_FRAMES - 1));
+        assert!(settle_needed_at(10 + HELD_SETTLE_FRAMES));
+    }
+
+    #[test]
+    fn lingered_waits_while_card_is_in_flight() {
+        const ADDR: u64 = 0xFFFF_8000_0013_0000;
+        const HANDLE: u64 = 0xFFFF_8000_0023_0000;
+
+        let _lock = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_subs = crate::host::set_test_submissions(7, 5);
+        let _cleanup = Cleanup { prev_subs, addr: ADDR, handle: HANDLE };
+
+        let key = test_resource_key();
+        let shape = test_shape(&key, 0);
+        let hosted = Hosted::for_test(&shape, 5).expect("test hosted");
+        let lingering_before = LINGERING.load(Relaxed);
+        LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((5, 2, HANDLE, hosted.clone()));
+        LINGERING.fetch_add(1, Relaxed);
+        with_registry(|r| {
+            r.lingering
+                .insert(HANDLE, (Shown { address: ADDR, key, view: [0; 10] }, hosted.clone()));
+        });
+
+        // Submission 6 is still in flight (`finished + 1 < started` -> true), even while preparing 7.
+        assert!(lingered_at(5, 10).is_empty());
+        assert!(crate::host::with_test_preparing(|| lingered_at(5, 10)).is_empty());
+
+        // Prior submission 6 has finished; submission 7 is preparing.
+        crate::host::set_test_submissions(7, 6);
+        assert!(lingered_at(6, 10).is_empty());
+        let popped = crate::host::with_test_preparing(|| lingered_at(6, 10));
+        assert_eq!(popped.len(), 1);
+        assert_eq!(popped[0].0, HANDLE);
+        assert_eq!(LINGERING.load(Relaxed), lingering_before);
     }
 }
