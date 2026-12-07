@@ -3453,6 +3453,8 @@ impl State {
                             // SAFETY: an open list; the slot is in the bound
                             // view heap and the list holds the chunk.
                             unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
+                        } else {
+                            once!("view tables: a shader reads the stage's table lists and the list has none; the root table is left unset");
                         }
                         continue;
                     }
@@ -3506,6 +3508,7 @@ impl State {
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                        once!(slot, "root view: a constant view's memory has no host copy; the root parameter is left unset");
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
