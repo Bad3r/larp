@@ -1758,7 +1758,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         // staged like any other.
         None if null => {
             super::host::null_for(&view, at);
-            super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
+            super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, super::host::null_shift_for(&view));
             None
         }
         None => {

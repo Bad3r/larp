@@ -12924,6 +12924,68 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, x)
     }
 
+    /// Emits `dx.op.getDimensions` in `self.cur` and extracts the channels selected by `dmask`.
+    fn emit_get_dimensions(&mut self, h: V, mip: V, kind: u32, uav: bool, dmask: u8) -> Vec<V> {
+        let cur = self.cur;
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let d = self.s.op(cur, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let one = self.s.m.i32(1);
+        let present = match kind {
+            1 => [true, false, false, true],
+            2 | 5 | 6 => [true, true, false, true],
+            _ => [true, true, true, true],
+        };
+        (0..4u32)
+            .filter(|ch| dmask >> ch & 1 != 0)
+            .map(|ch| {
+                if (ch == 3 && uav) || !present[ch as usize] {
+                    one
+                } else {
+                    self.s.m.extract(cur, d, ch)
+                }
+            })
+            .collect()
+    }
+
+    /// Emits `dx.op.textureLoad.{i32,f32}` in `self.cur` and returns its result struct.
+    fn emit_texture_load(&mut self, h: V, mip: V, cs: &[V], int_load: bool) -> V {
+        let cur = self.cur;
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mut args = vec![h, mip];
+        args.extend_from_slice(cs);
+        args.extend([iu, iu, iu]);
+        if int_load {
+            let i32t = self.s.t.i32;
+            let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            self.s.op(cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)
+        } else {
+            self.s.op(
+                cur,
+                "textureLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                66,
+                &args,
+            )
+        }
+    }
+
+    /// Computes mutually exclusive `(cond_uav, cond_srv)` lane guards from a `SLOT_SHIFTS` word.
+    fn uav_srv_guards(&mut self, shift: V, guard: Option<V>) -> (V, V) {
+        let cur = self.cur;
+        let mark = self.s.m.i32(super::shader::SHIFT_TEXTURE_UAV);
+        let is_uav = self.s.m.cmp(cur, pred::EQ, shift, mark);
+        let is_srv = self.s.m.cmp(cur, pred::NE, shift, mark);
+        match guard {
+            Some(g) => (
+                self.s.m.bin(cur, Bin::And, g, is_uav),
+                self.s.m.bin(cur, Bin::And, g, is_srv),
+            ),
+            None => (is_uav, is_srv),
+        }
+    }
+
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -12996,10 +13058,8 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked image")?;
         let store = name.starts_with("image_store");
-        let uav = store
-            || self
-                .used_kind(src)
-                .is_some_and(|u| u.kind == ResourceType::Uav);
+        let used = self.used_kind(src);
+        let uav = store || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
@@ -13177,32 +13237,34 @@ impl<'a> Lower<'a> {
             // Width, height, depth or layers, levels (per dmask) of the level
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
-            let h = self.handle(site, src, false, props)?;
-            let mip = if uav {
-                self.s.m.undef(self.s.t.i32)
-            } else {
-                addr_val(self, 0)?
-            };
-            let i32t = self.s.t.i32;
-            let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-            let d = self
-                .s
-                .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-            let one = self.s.m.i32(1);
-            let present = match kind {
-                1 => [true, false, false, true],
-                2 | 5 | 6 => [true, true, false, true],
-                _ => [true, true, true, true],
-            };
+            let iu = self.s.m.undef(self.s.t.i32);
+            let mip = if uav { iu } else { addr_val(self, 0)? };
             let Operand::Vector { reg, .. } = *data else {
                 return Err("an image result");
             };
-            for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                let x = if ch == 3 && uav || !present[ch as usize] {
-                    one
-                } else {
-                    self.s.m.extract(c, d, ch)
-                };
+            let xs = if !uav
+                && kind != 5
+                && used.is_none()
+                && let Some(shift) = self.view_shift(src)?
+            {
+                let zero = self.s.m.i32(0);
+                let (cond_uav, cond_srv) = self.uav_srv_guards(shift, guard);
+                let at = self.begin_guarded(Some(cond_uav));
+                let h = self.handle(site, src, false, (kind | 0x1000, 0x409))?;
+                let uav_xs = self.emit_get_dimensions(h, iu, kind, true, *dmask);
+                let pairs: Vec<(V, V)> = uav_xs.into_iter().map(|v| (v, zero)).collect();
+                let uav_vals = self.end_guarded(at, &pairs);
+
+                let at = self.begin_guarded(Some(cond_srv));
+                let h = self.handle(site, src, false, (kind, 0x409))?;
+                let srv_xs = self.emit_get_dimensions(h, mip, kind, false, *dmask);
+                let pairs: Vec<(V, V)> = srv_xs.into_iter().zip(uav_vals).collect();
+                self.end_guarded(at, &pairs)
+            } else {
+                let h = self.handle(site, src, false, props)?;
+                self.emit_get_dimensions(h, mip, kind, uav, *dmask)
+            };
+            for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -13216,15 +13278,24 @@ impl<'a> Lower<'a> {
         } else {
             props
         };
-        let h = self.handle(site, src, false, load_props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
+        let channels: Vec<u32> = if op == 73 {
+            vec![0, 1, 2, 3]
+        } else {
+            (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
+        };
+        let Operand::Vector { reg, .. } = *data else {
+            return Err("an image result");
+        };
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
-        let rs = if sample {
+        let raw_channels: Vec<V> = if sample {
+            let h = self.handle(site, src, false, load_props)?;
+            let rs = {
             let ss = self
                 .descriptors
                 .get(&(site, true))
@@ -13639,65 +13710,87 @@ impl<'a> Lower<'a> {
                 }
                 None => Vec::new(),
             }
+            };
+            channels
+                .iter()
+                .map(|&ch| match gathered {
+                    Some(g) => Ok(g[ch as usize]),
+                    None => {
+                        // The channel of the last result, or of the result the number picks.
+                        let (&last, rest) = rs.split_last().ok_or("an image access without a result")?;
+                        let mut x = self.s.m.extract(c, last, ch);
+                        if let Some(edge) = chosen {
+                            for (k, &r) in rest.iter().enumerate().rev() {
+                                let y = self.s.m.extract(c, r, ch);
+                                let k = self.s.m.i32(k as u32);
+                                let is = self.s.m.cmp(c, pred::EQ, edge, k);
+                                x = self.s.m.select(c, is, y, x);
+                            }
+                        }
+                        Ok(x)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?
         } else {
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
                 *slot = addr_val(self, k)?;
             }
-            let mip = if name == "image_load_mip" {
+            let mip_srv = if name == "image_load_mip" {
                 addr_val(self, coords)?
-            } else if uav {
-                // Our declarations have four channels.
-                self.s.flags |= flags::TYPED_UAV_LOADS;
-                iu
             } else {
                 self.s.m.i32(0)
             };
-            let mut args = vec![h, mip];
-            args.extend(&cs);
-            args.extend([iu, iu, iu]);
-            if int_load {
-                let i32t = self.s.t.i32;
-                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-                vec![self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)]
+            if !uav
+                && used.is_none()
+                && let Some(shift) = self.view_shift(src)?
+            {
+                // Bindless ResourceHeap descriptors carry no Static SRV/UAV tag, so test the host's
+                // SLOT_SHIFTS mark to dispatch between RWTexture (UAV) and Texture (SRV) handles.
+                self.s.flags |= flags::TYPED_UAV_LOADS;
+                let comp = if int_load { 0x405 } else { 0x409 };
+                let fallback = if int_load { self.s.m.i32(0) } else { self.s.m.f32(0) };
+                let (cond_uav, cond_srv) = self.uav_srv_guards(shift, guard);
+
+                let at = self.begin_guarded(Some(cond_uav));
+                let h = self.handle(site, src, false, (kind | 0x1000, comp))?;
+                let r_uav = self.emit_texture_load(h, iu, &cs, int_load);
+                let then_uav = self.cur;
+                let pairs: Vec<(V, V)> = channels
+                    .iter()
+                    .map(|&ch| (self.s.m.extract(then_uav, r_uav, ch), fallback))
+                    .collect();
+                let uav_vals = self.end_guarded(at, &pairs);
+
+                let at = self.begin_guarded(Some(cond_srv));
+                let h = self.handle(site, src, false, (kind, comp))?;
+                let r_srv = self.emit_texture_load(h, mip_srv, &cs, int_load);
+                let then_srv = self.cur;
+                let pairs: Vec<(V, V)> = channels
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &ch)| (self.s.m.extract(then_srv, r_srv, ch), uav_vals[idx]))
+                    .collect();
+                self.end_guarded(at, &pairs)
             } else {
-                vec![self.s.op(
-                    c,
-                    "textureLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    66,
-                    &args,
-                )]
+                let h = self.handle(site, src, false, load_props)?;
+                let mip = if uav {
+                    // Our declarations have four channels.
+                    self.s.flags |= flags::TYPED_UAV_LOADS;
+                    iu
+                } else {
+                    mip_srv
+                };
+                let r = self.emit_texture_load(h, mip, &cs, int_load);
+                let cur = self.cur;
+                channels
+                    .iter()
+                    .map(|&ch| self.s.m.extract(cur, r, ch))
+                    .collect()
             }
         };
-        let Operand::Vector { reg, .. } = *data else {
-            return Err("an image result");
-        };
-        let channels: Vec<u32> = if op == 73 {
-            vec![0, 1, 2, 3]
-        } else {
-            (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
-        };
-        let mut xs = Vec::new();
-        for ch in channels {
-            let x = match gathered {
-                Some(g) => g[ch as usize],
-                None => {
-                    // The channel of the last result, or of the result the number picks.
-                    let (&last, rest) = rs.split_last().ok_or("an image access without a result")?;
-                    let mut x = self.s.m.extract(c, last, ch);
-                    if let Some(edge) = chosen {
-                        for (k, &r) in rest.iter().enumerate().rev() {
-                            let y = self.s.m.extract(c, r, ch);
-                            let k = self.s.m.i32(k as u32);
-                            let is = self.s.m.cmp(c, pred::EQ, edge, k);
-                            x = self.s.m.select(c, is, y, x);
-                        }
-                    }
-                    x
-                }
-            };
+        let mut xs = Vec::with_capacity(raw_channels.len());
+        for x in raw_channels {
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
@@ -13710,13 +13803,14 @@ impl<'a> Lower<'a> {
         }
         if *d16 {
             // Two channels per VGPR, low half first (an odd last high half 0).
+            let cur = self.cur;
             let k16 = self.s.m.i32(16);
             xs = xs
                 .chunks(2)
                 .map(|p| match *p {
                     [lo, hi] => {
-                        let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
-                        self.s.m.bin(c, Bin::Or, lo, hi)
+                        let hi = self.s.m.bin(cur, Bin::Shl, hi, k16);
+                        self.s.m.bin(cur, Bin::Or, lo, hi)
                     }
                     _ => p[0],
                 })
@@ -15681,11 +15775,55 @@ mod int_image_load_tests {
         ]
     }
 
+    const fn image_store_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | 0x08 << 18 | (dmask as u32 & 0xF) << 8 | 1 << 3,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
     const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
         [
             0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
             0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
         ]
+    }
+
+    fn lower_test_cs(
+        wave64: bool,
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        words: &[u32],
+    ) -> super::Lowered {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
     }
 
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
@@ -15703,11 +15841,9 @@ mod int_image_load_tests {
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
 
-        let native = NativeProgram {
-            stage: HwStage::Cs,
-            wave64: false,
-            vgprs: 8,
-            layout: vec![
+        let lowered = lower_test_cs(
+            false,
+            vec![
                 RootParam {
                     root: RootType::Constants,
                     table_offset_dwords: 0,
@@ -15733,7 +15869,7 @@ mod int_image_load_tests {
                     slot: 2,
                 },
             ],
-            used: vec![
+            vec![
                 UsedResource {
                     kind: ResourceType::Uav,
                     root: RootType::Table,
@@ -15755,29 +15891,17 @@ mod int_image_load_tests {
                     slot: 2,
                 },
             ],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 7 << 1,
-                threads: [1, 1, 1],
-            }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
-        let stage_io = io::raise(&p, &native).expect("io::raise");
-        let lowered = super::lower(&super::Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &stage_io,
-            res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
-            mesh_stride: 0,
-        })
-        .expect("lower");
+            &words,
+        );
+        let container = crate::Container::parse(&lowered.dxil).expect("parse DXIL container");
+        let features = container
+            .part(crate::FourCC::SFI0)
+            .map_or(0, |p| u64::from_le_bytes(p.data[..8].try_into().unwrap()));
+        assert_eq!(
+            features & 0x800,
+            0,
+            "table-bound SRV image_load must not set TYPED_UAV_LOADS: {features:#x}"
+        );
         lowered.dxil
     }
 
@@ -16149,6 +16273,164 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn table_bound_srv_image_load_does_not_bind_slot_shifts() {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx8(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        words.push(vop1(0x001, 1, 2));
+        words.push(vop1(0x001, 2, 3));
+        words.extend_from_slice(&image_load_2d(5, 1, 16, 0xF));
+        words.extend_from_slice(&image_store_2d(5, 1, 8, 0xF));
+        words.push(S_ENDPGM);
+
+        let lowered = lower_test_cs(
+            false,
+            vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            &words,
+        );
+        assert!(
+            !lowered.root_srvs.contains(&super::super::shader::SLOT_SHIFTS),
+            "table-bound SRV image_load must not bind SLOT_SHIFTS: {:?}",
+            lowered.root_srvs
+        );
+    }
+
+    #[test]
+    fn bindless_resource_heap_image_load_emits_guarded_uav_and_srv_paths() {
+        // s0 = ResourceHeap handle offset, s[2:3] = root constants (v1, v2 coords),
+        // s4 = UAV output texture table -> s[8:15] (image_store does not touch SLOT_SHIFTS),
+        // s0 -> s_load_dwordx8 s[16:23].
+        let mut words = vec![s_mov_b32(1, 0x80), s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx8(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 0));
+        words.push(vop1(0x001, 1, 2));
+        words.push(vop1(0x001, 2, 3));
+        words.extend_from_slice(&image_load_2d(5, 1, 16, 0xF));
+        words.extend_from_slice(&image_store_2d(5, 1, 8, 0xF));
+        words.push(S_ENDPGM);
+
+        let layout = vec![
+            RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 2,
+                slot: 1,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 2,
+            },
+        ];
+        let used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 4,
+            slot: 2,
+        }];
+
+        for wave64 in [false, true] {
+            let lowered = lower_test_cs(wave64, layout.clone(), used.clone(), &words);
+            assert!(
+                lowered.root_srvs.contains(&super::super::shader::SLOT_SHIFTS),
+                "bindless ResourceHeap image_load (wave64={wave64}) must bind SLOT_SHIFTS: {:?}",
+                lowered.root_srvs
+            );
+            let names = dxil_names(&lowered.dxil);
+            assert!(
+                names.iter().any(|n| n == "dx.op.createHandleFromHeap"),
+                "wave64={wave64}: {names:?}"
+            );
+            assert!(
+                names.iter().any(|n| n == "dx.op.annotateHandle"),
+                "wave64={wave64}: {names:?}"
+            );
+            assert!(
+                names.iter().any(|n| n == "dx.op.textureLoad.f32"),
+                "wave64={wave64}: {names:?}"
+            );
+            assert!(
+                names.iter().any(|n| n == "dx.op.rawBufferLoad.f32"),
+                "wave64={wave64}: {names:?}"
+            );
+            let container = crate::Container::parse(&lowered.dxil).expect("parse DXIL container");
+            let sfi0 = container
+                .part(crate::FourCC::SFI0)
+                .expect("SFI0 part present");
+            let features = u64::from_le_bytes(sfi0.data[..8].try_into().unwrap());
+            assert_ne!(
+                features & 0x800,
+                0,
+                "TYPED_UAV_LOADS (0x800) must be set in SFI0 (wave64={wave64}): {features:#x}"
+            );
+        }
     }
 }
 
