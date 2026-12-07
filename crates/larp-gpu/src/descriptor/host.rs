@@ -1235,6 +1235,13 @@ impl HostHeap {
         true
     }
 
+    /// Whether title slot `index` has been made (`made != 0`).
+    pub(crate) fn is_made(&self, index: u32) -> bool {
+        self.made
+            .get(index as usize)
+            .is_some_and(|m| m.load(std::sync::atomic::Ordering::Relaxed) != 0)
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
@@ -1742,6 +1749,9 @@ impl HostHeap {
         let current = if view.is_some() { key } else { 0 };
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
+        }
+        if view.is_none() && prev_made != 0 && crate::slotfree::is_held(handle) {
+            return None;
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
