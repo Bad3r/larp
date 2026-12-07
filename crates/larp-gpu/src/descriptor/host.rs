@@ -1921,6 +1921,10 @@ impl HostHeap {
                         }
                         return Some(view);
                     }
+                    crate::texevents::Hold::Unchanged => {
+                        self.made[index as usize].store(key, std::sync::atomic::Ordering::Relaxed);
+                        return Some(view);
+                    }
                     crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
                 }
             } else {
