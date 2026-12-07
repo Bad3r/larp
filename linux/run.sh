@@ -422,30 +422,29 @@ dlss_symlinks=()
 VKD3D_PROTON_USED="Proton's own"
 VKD3D_PROTON_WARNING=""
 VKD3D_PATCHED_DIR=""
-# Installs the vkd3d-proton in LOCAL_VKD3D_CUSTOM_DIR into the prefix; fails when it has neither DLL.
+# Prepares the custom vkd3d-proton in LOCAL_VKD3D_CUSTOM_DIR for installation inside the batch
+# launch after Proton's prefix setup; fails when only one of the two DLLs is present.
 larp_use_custom_vkd3d() {
-  local vkd_dll
-  if [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" && -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
+  local vkd_dir vkd_dll
+  vkd_dir="$(larp_abspath "$LOCAL_VKD3D_CUSTOM_DIR")"
+  if [[ -f "$vkd_dir/d3d12.dll" && -f "$vkd_dir/d3d12core.dll" ]]; then
     for vkd_dll in d3d12.dll d3d12core.dll; do
-      if ! larp_is_pe64 "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll"; then
-        printf 'error: %s/%s is not a 64-bit Windows PE DLL.\n' "$LOCAL_VKD3D_CUSTOM_DIR" "$vkd_dll" >&2
+      if ! larp_is_pe64 "$vkd_dir/$vkd_dll"; then
+        printf 'error: %s/%s is not a 64-bit Windows PE DLL.\n' "$vkd_dir" "$vkd_dll" >&2
         exit 1
       fi
-      if larp_is_wine_builtin "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll"; then
-        printf "error: %s/%s is Wine's builtin DLL, not vkd3d-proton.\n" "$LOCAL_VKD3D_CUSTOM_DIR" "$vkd_dll" >&2
+      if larp_is_wine_builtin "$vkd_dir/$vkd_dll"; then
+        printf "error: %s/%s is Wine's builtin DLL, not vkd3d-proton.\n" "$vkd_dir" "$vkd_dll" >&2
         exit 1
-      fi
-      if [[ "$PRINT_ENV" -eq 0 && -d "$SYS32" ]]; then
-        # The callers test this function in a condition, where set -e is off: exit here.
-        larp_install_if_changed "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll" "$SYS32/$vkd_dll" 1 || exit 1
       fi
     done
+    extra_pv_paths+=("$vkd_dir")
     # larp_dll_overrides dropped any inherited d3d12 and d3d12core entries.
     export WINEDLLOVERRIDES="d3d12=n,b;d3d12core=n,b;$WINEDLLOVERRIDES"
-    VKD3D_PROTON_USED="patched ($LOCAL_VKD3D_CUSTOM_DIR), installed before Proton's prefix setup"
-    VKD3D_PATCHED_DIR="$LOCAL_VKD3D_CUSTOM_DIR"
-  elif [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" || -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
-    printf 'error: incomplete %s (need both 64-bit d3d12.dll and d3d12core.dll).\n' "$LOCAL_VKD3D_CUSTOM_DIR" >&2
+    VKD3D_PROTON_USED="patched ($vkd_dir), installed after Proton's prefix setup"
+    VKD3D_PATCHED_DIR="$vkd_dir"
+  elif [[ -f "$vkd_dir/d3d12.dll" || -f "$vkd_dir/d3d12core.dll" ]]; then
+    printf 'error: incomplete %s (need both 64-bit d3d12.dll and d3d12core.dll).\n' "$vkd_dir" >&2
     exit 1
   else
     return 1
@@ -917,14 +916,25 @@ done
 BATCH_FILE="$(mktemp -p "$LOCAL_CACHE_DIR" larp-launch.XXXXXX.cmd)"
 BATCH_WIN="$(larp_to_wine_path "$BATCH_FILE")"
 
-cat > "$BATCH_FILE" <<EOF
-@echo off
-setlocal disabledelayedexpansion
-$BATCH_CMD_LINE >> $LOG_WIN_QUOTED 2>&1
-set LARP_RC=%ERRORLEVEL%
-echo [larp exited with code %LARP_RC%] >> $LOG_WIN_QUOTED
-exit /b %LARP_RC%
-EOF
+{
+  printf '@echo off\n'
+  printf 'setlocal disabledelayedexpansion\n'
+  if [[ -n "$VKD3D_PATCHED_DIR" ]]; then
+    for vkd_dll in d3d12.dll d3d12core.dll; do
+      vkd_src_win="$(larp_cmd_quote "$(larp_to_wine_path "$VKD3D_PATCHED_DIR/$vkd_dll")")"
+      printf 'if exist "C:\\windows\\system32\\%s" del /f /q "C:\\windows\\system32\\%s" >nul 2>&1\n' "$vkd_dll" "$vkd_dll"
+      printf 'copy /y /b %s "C:\\windows\\system32\\%s" >nul 2>> %s\n' "$vkd_src_win" "$vkd_dll" "$LOG_WIN_QUOTED"
+      printf 'if errorlevel 1 (\n'
+      printf '  echo [launcher] error: failed to install custom %s into C:\\windows\\system32 >> %s\n' "$vkd_dll" "$LOG_WIN_QUOTED"
+      printf '  exit /b 1\n'
+      printf ')\n'
+    done
+  fi
+  printf '%s >> %s 2>&1\n' "$BATCH_CMD_LINE" "$LOG_WIN_QUOTED"
+  printf 'set LARP_RC=%%ERRORLEVEL%%\n'
+  printf 'echo [larp exited with code %%LARP_RC%%] >> %s\n' "$LOG_WIN_QUOTED"
+  printf 'exit /b %%LARP_RC%%\n'
+} > "$BATCH_FILE"
 
 TAIL_PID=""
 cleanup() {
@@ -951,8 +961,8 @@ ELAPSED="$(( $(date +%s) - START_TS ))"
 sleep 0.2
 LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$ACTUAL_LOG" | tail -n 1 | tr -d '\r')"
 
-# Proton's prefix setup copies its own d3d12.dll and d3d12core.dll into system32 on every
-# run, after the patched build was installed above: say which build the run really had.
+# Verify that the batch-installed custom d3d12.dll and d3d12core.dll are present in
+# system32 after the run (Proton's prefix setup copies its own before the batch runs).
 if [[ -n "$VKD3D_PATCHED_DIR" && -d "$SYS32" ]]; then
   if cmp -s -- "$VKD3D_PATCHED_DIR/d3d12.dll" "$SYS32/d3d12.dll" \
       && cmp -s -- "$VKD3D_PATCHED_DIR/d3d12core.dll" "$SYS32/d3d12core.dll"; then
