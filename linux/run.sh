@@ -450,9 +450,40 @@ if [[ "$FSR4_FG_ON" -eq 1 && "$GPU_VENDOR" != amd ]]; then
   printf 'warning: --fsr4-fg applies to AMD GPUs only; this is %s, so it is ignored.\n' "$GPU_VENDOR" >&2
   FSR4_FG_SHOWN="off (not AMD)"
 fi
+# Installs the vkd3d-proton in LOCAL_VKD3D_CUSTOM_DIR into the prefix; fails when it has neither DLL.
+larp_use_custom_vkd3d() {
+  local vkd_dll
+  if [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" && -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
+    for vkd_dll in d3d12.dll d3d12core.dll; do
+      if ! larp_is_pe64 "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll"; then
+        printf 'error: %s/%s is not a 64-bit Windows PE DLL.\n' "$LOCAL_VKD3D_CUSTOM_DIR" "$vkd_dll" >&2
+        exit 1
+      fi
+      if [[ "$PRINT_ENV" -eq 0 && -d "$SYS32" ]]; then
+        # The callers test this function in a condition, where set -e is off: exit here.
+        larp_install_if_changed "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll" "$SYS32/$vkd_dll" 1 || exit 1
+      fi
+    done
+    # larp_dll_overrides dropped any inherited d3d12 and d3d12core entries.
+    export WINEDLLOVERRIDES="d3d12=n,b;d3d12core=n,b;$WINEDLLOVERRIDES"
+    VKD3D_PROTON_USED="patched ($LOCAL_VKD3D_CUSTOM_DIR), installed before Proton's prefix setup"
+    VKD3D_PATCHED_DIR="$LOCAL_VKD3D_CUSTOM_DIR"
+  elif [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" || -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
+    printf 'error: incomplete %s (need both 64-bit d3d12.dll and d3d12core.dll).\n' "$LOCAL_VKD3D_CUSTOM_DIR" >&2
+    exit 1
+  else
+    return 1
+  fi
+}
+
 case "$GPU_VENDOR" in
   nvidia)
     export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache,no_descriptor_heap}"
+    # A vkd3d-proton of your own only when LARP_VKD3D_PROTON_DIR names it: the shipped one is AMD's.
+    if [[ -n "${LARP_VKD3D_PROTON_DIR:-}" ]] && ! larp_use_custom_vkd3d; then
+      printf 'error: LARP_VKD3D_PROTON_DIR=%s has no d3d12.dll and d3d12core.dll.\n' "$LARP_VKD3D_PROTON_DIR" >&2
+      exit 1
+    fi
     export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
     export VKD3D_FILTER_DEVICE_NAME="${VKD3D_FILTER_DEVICE_NAME:-NVIDIA}"
     export DXVK_FILTER_DEVICE_NAME="${DXVK_FILTER_DEVICE_NAME:-NVIDIA}"
@@ -483,24 +514,7 @@ case "$GPU_VENDOR" in
     export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache,no_descriptor_heap}"
     export VKD3D_FORCE_WAVE32="${VKD3D_FORCE_WAVE32:-1}"
 
-    if [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" && -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
-      for vkd_dll in d3d12.dll d3d12core.dll; do
-        if ! larp_is_pe64 "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll"; then
-          printf 'error: %s/%s is not a 64-bit Windows PE DLL.\n' "$LOCAL_VKD3D_CUSTOM_DIR" "$vkd_dll" >&2
-          exit 1
-        fi
-        if [[ "$PRINT_ENV" -eq 0 && -d "$SYS32" ]]; then
-          larp_install_if_changed "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll" "$SYS32/$vkd_dll" 1
-        fi
-      done
-      # larp_dll_overrides dropped any inherited d3d12 and d3d12core entries.
-      export WINEDLLOVERRIDES="d3d12=n,b;d3d12core=n,b;$WINEDLLOVERRIDES"
-      VKD3D_PROTON_USED="patched ($LOCAL_VKD3D_CUSTOM_DIR), installed before Proton's prefix setup"
-      VKD3D_PATCHED_DIR="$LOCAL_VKD3D_CUSTOM_DIR"
-    elif [[ -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12.dll" || -f "$LOCAL_VKD3D_CUSTOM_DIR/d3d12core.dll" ]]; then
-      printf 'error: incomplete %s (need both 64-bit d3d12.dll and d3d12core.dll).\n' "$LOCAL_VKD3D_CUSTOM_DIR" >&2
-      exit 1
-    else
+    if ! larp_use_custom_vkd3d; then
       VKD3D_PROTON_WARNING="warning: no patched vkd3d-proton in $LOCAL_VKD3D_CUSTOM_DIR. On an AMD GPU, Proton's own build leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Build vkd3d-proton with the patches in patches/ and put its d3d12.dll and d3d12core.dll there (see docs/linux/gpu.md)."
       printf '%s\n' "$VKD3D_PROTON_WARNING" >&2
     fi

@@ -133,7 +133,7 @@ Debugging DLLs are **opt-in** in `linux/setup.sh` (pass `--accept-debug-licenses
 
 Do **not** replace these with Windows system binaries:
 
-- **`d3d12.dll` and `d3d12core.dll`:** Must remain `vkd3d-proton` (Proton's own on NVIDIA, or [`linux/vkd3d-proton/`](../../linux/vkd3d-proton) on AMD). Never place Microsoft's Agility SDK `D3D12\D3D12Core.dll` beside `larp.exe` on Linux.
+- **`d3d12.dll` and `d3d12core.dll`:** Must remain `vkd3d-proton` (Proton's own on NVIDIA unless `LARP_VKD3D_PROTON_DIR` names one, or [`linux/vkd3d-proton/`](../../linux/vkd3d-proton) on AMD). Never place Microsoft's Agility SDK `D3D12\D3D12Core.dll` beside `larp.exe` on Linux.
 - **`dxgi.dll`:** Must remain DXVK (`WINEDLLOVERRIDES="dxgi=n,b"`). Wine's builtin `dxgi.dll` causes pre-draw crashes in `libvkd3d-1.dll`.
 - **`nvapi64.dll` and `nvofapi64.dll`:** Must remain Proton's `dxvk-nvapi` (`PROTON_FORCE_NVAPI=1`).
 - **`xaudio2_9.dll`:** Proton's FAudio-backed builtin avoids Windows CoreAudio/WinRT dependencies.
@@ -144,7 +144,7 @@ Do **not** replace these with Windows system binaries:
 
 ## 6. `WINEDLLOVERRIDES`, `user.reg`, and Prefix Refresh
 
-- `linux/run.sh` strips inherited overrides for `d3d12`, `d3d12core`, `dxgi`, `d3d11`, and `d3dcompiler_47` (preventing Steam non-Steam shortcut overrides like `dxgi=b` from breaking DXVK), then enforces `dxgi=n,b;d3dcompiler_47=n,b` (plus `d3d12=n,b;d3d12core=n,b` on AMD when using patched `vkd3d-proton`).
+- `linux/run.sh` strips inherited overrides for `d3d12`, `d3d12core`, `dxgi`, `d3d11`, and `d3dcompiler_47` (preventing Steam non-Steam shortcut overrides like `dxgi=b` from breaking DXVK), then enforces `dxgi=n,b;d3dcompiler_47=n,b` (plus `d3d12=n,b;d3d12core=n,b` when a patched or custom `vkd3d-proton` is installed: AMD, or NVIDIA with `LARP_VKD3D_PROTON_DIR`).
 - Do not pin `"*d3dcompiler_47"="native"` in `user.reg`; `linux/run.sh`'s `d3dcompiler_47=n,b` already prefers the native DLL while preserving fallback if removed.
 - If a Proton update overwrites files in `$WINEPREFIX/pfx/drive_c/windows/system32/`, re-apply cached native DLLs without redownloading:
   ```bash
