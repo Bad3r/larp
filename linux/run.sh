@@ -459,6 +459,10 @@ larp_use_custom_vkd3d() {
         printf 'error: %s/%s is not a 64-bit Windows PE DLL.\n' "$LOCAL_VKD3D_CUSTOM_DIR" "$vkd_dll" >&2
         exit 1
       fi
+      if larp_is_wine_builtin "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll"; then
+        printf "error: %s/%s is Wine's builtin DLL, not vkd3d-proton.\n" "$LOCAL_VKD3D_CUSTOM_DIR" "$vkd_dll" >&2
+        exit 1
+      fi
       if [[ "$PRINT_ENV" -eq 0 && -d "$SYS32" ]]; then
         # The callers test this function in a condition, where set -e is off: exit here.
         larp_install_if_changed "$LOCAL_VKD3D_CUSTOM_DIR/$vkd_dll" "$SYS32/$vkd_dll" 1 || exit 1
