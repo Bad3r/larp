@@ -75,6 +75,13 @@ pub const SLOT_SHIFTS: u8 = 253;
 /// first frames. No raw read goes through such a slot, so no offset takes it.
 pub const SHIFT_STRUCTURE: u32 = 0x80;
 
+/// The [`SLOT_SHIFTS`] dword of a host view heap slot that shows a texture
+/// unordered access view (`View::Unordered` of a texture, or a null texture
+/// UAV), and of no other slot. A bindless `ResourceHeap` `image_load` or
+/// `image_get_resinfo` with no used-resource entry tests this mark to choose
+/// between an `RWTexture` (UAV) handle and a `Texture` (SRV) handle.
+pub const SHIFT_TEXTURE_UAV: u32 = 0x40;
+
 /// `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is a raw buffer of host view
 /// slots the host binds for the stage: a view table's user-data dword is
 /// the byte offset of the table's list there times 8, and the descriptor at
