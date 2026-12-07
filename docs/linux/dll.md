@@ -63,7 +63,6 @@ Proton prefixes ship Wine-builtin reimplementations of the MSVC 14.x runtime. Bo
 ### AMD FidelityFX (FSR) & DittoSR
 
 - **AMD FSR (`LARP_FSR_PATH`):** `FSR_ACCEPT_LICENSE=1 ./linux/setup.sh` downloads `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, and `amd_fidelityfx_framegeneration_dx12.dll` from the AMD FidelityFX SDK `v2.4.0` (SHA-256 pinned; license: <https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/docs/license.md>) into `$LARP_LINUX_DATA/fsr`, on any GPU. `linux/run.sh` sets `LARP_FSR_PATH` to that folder when you have not set it. To use your own DLLs, set `LARP_FSR_PATH` to their folder; `linux/run.sh` converts Linux paths or accepts `Z:\...` Windows paths.
-- **AMD FSR 4 Frame Generation (`--fsr4-fg`):** Place 64-bit `amdxcffx64.dll` in `$LARP_LINUX_DATA/fsr4/` or `$LARP_LINUX_DATA/fsr/`. `linux/run.sh` installs it into `system32` on AMD GPUs and sets `FSR4_UPGRADE=1` when `--fsr4-fg` / `LARP_FSR4_FG=1` is enabled.
 - **Patched `vkd3d-proton` for AMD RADV:** Shipped in [`linux/vkd3d-proton/`](../../linux/vkd3d-proton) (`d3d12.dll` and `d3d12core.dll`) for AMD GPUs only (see [gpu.md](gpu.md)).
 - **DittoSR (`LARP_DITTOSR_PATH`):** Point `LARP_DITTOSR_PATH` at the folder holding DittoSR's `amd_fidelityfx_dx12.dll` and `dittosr.ini`.
 
