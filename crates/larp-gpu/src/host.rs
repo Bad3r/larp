@@ -1293,9 +1293,59 @@ pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
 }
 
+thread_local! {
+    /// Whether the current thread is inside `Host::texture_send` (after
+    /// `STARTED` was incremented for `this_submission`, before `this_submission`'s
+    /// lists are sent to the card).
+    static PREPARING_TEXTURE_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct PreparingGuard(bool);
+
+impl PreparingGuard {
+    fn enter() -> Self {
+        Self(PREPARING_TEXTURE_SEND.with(|p| p.replace(true)))
+    }
+}
+
+impl Drop for PreparingGuard {
+    fn drop(&mut self) {
+        PREPARING_TEXTURE_SEND.with(|p| p.set(self.0));
+    }
+}
+
 /// The number of the last submission started.
 pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
+}
+
+/// Whether any GPU submission sent before this point is still running on the
+/// card or being landed by the relay.
+///
+/// Inside `Host::texture_send`, `STARTED` already includes the submission
+/// being prepared (not yet sent to the card), so `FINISHED + 1 < STARTED`
+/// checks prior submissions. Outside `Host::texture_send`, `FINISHED < STARTED`
+/// also covers a submission currently being prepared or sent on another thread.
+pub(crate) fn card_in_flight() -> bool {
+    let preparing = u64::from(PREPARING_TEXTURE_SEND.with(std::cell::Cell::get));
+    flying() || FINISHED.load(Ordering::Acquire).saturating_add(preparing) < STARTED.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) static SUBMISSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn set_test_submissions(started: u64, finished: u64) -> (u64, u64) {
+    (
+        STARTED.swap(started, Ordering::AcqRel),
+        FINISHED.swap(finished, Ordering::AcqRel),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_preparing<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = PreparingGuard::enter();
+    f()
 }
 
 /// `LARP_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once
@@ -6101,10 +6151,11 @@ const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
 const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
+const WHY_VIEWS: usize = 9;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
+/// settles; settles by reason ([`WHY_SYNC`]..; 3 and 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -7532,7 +7583,7 @@ fn late_line(frames: f64) {
         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
-         another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
+         another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, held texture views {:.1}, \
          a blocking fence wait {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
@@ -7547,6 +7598,7 @@ fn late_line(frames: f64) {
         s[17],
         s[WHY_RUN],
         s[WHY_MOST],
+        s[WHY_VIEWS],
         s[WHY_FENCE],
         s[13],
         s[14],
@@ -7571,13 +7623,15 @@ fn late_line(frames: f64) {
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
+             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, held texture views {:.1}, \
+             a blocking fence wait {:.1}",
             w[WHY_SYNC],
             w[WHY_VALUE],
             w[WHY_STALE],
             w[WHY_READ],
             w[WHY_RUN],
             w[WHY_MOST],
+            w[WHY_VIEWS],
             w[WHY_FENCE],
         );
     }
@@ -11450,10 +11504,19 @@ impl Host {
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
         let flown = late;
-        if flown && self.card_results_low() {
-            let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
-            settled += settling.elapsed();
+        if flown && flying() {
+            let reason = if self.card_results_low() {
+                Some(WHY_MOST)
+            } else if crate::texevents::settle_needed() {
+                Some(WHY_VIEWS)
+            } else {
+                None
+            };
+            if let Some(why) = reason {
+                let settling = std::time::Instant::now();
+                self.settle(&mut submitted, why);
+                settled += settling.elapsed();
+            }
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
@@ -11464,7 +11527,10 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
+        {
+            let _preparing = PreparingGuard::enter();
+            self.texture_send(this_submission);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -19629,7 +19695,7 @@ mod timing_switch_tests {
 
 #[cfg(test)]
 mod initialized_host_tests {
-    use super::initialized;
+    use super::{SUBMISSION_TEST_LOCK, card_in_flight, initialized, set_test_submissions, with_test_preparing};
     use std::sync::OnceLock;
 
     #[test]
@@ -19639,6 +19705,33 @@ mod initialized_host_tests {
         assert!(cell.get().is_none());
         cell.set(Some(7)).expect("set test host");
         assert_eq!(initialized(&cell), Some(&7));
+    }
+
+    #[test]
+    fn card_in_flight_accounts_for_preparing_submission() {
+        struct Reset((u64, u64));
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_test_submissions(self.0.0, self.0.1);
+            }
+        }
+
+        let _lock = SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = set_test_submissions(10, 10);
+        let _reset = Reset(prev);
+
+        assert!(!card_in_flight());
+        assert!(!with_test_preparing(card_in_flight));
+
+        set_test_submissions(11, 10);
+        assert!(card_in_flight());
+        assert!(!with_test_preparing(card_in_flight));
+
+        set_test_submissions(12, 10);
+        assert!(card_in_flight());
+        assert!(with_test_preparing(card_in_flight));
     }
 }
 
