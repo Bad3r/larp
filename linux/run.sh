@@ -317,7 +317,7 @@ export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
 # Map short aliases (matching larp-linux) when LARP_* counterparts are unset.
 map_short_alias() {
   local short_name="$1" larp_name="$2"
-  if [[ -z "${!larp_name:-}" && -n "${!short_name:-}" ]]; then
+  if [[ -z "${!larp_name+x}" && -n "${!short_name+x}" ]]; then
     export "$larp_name=${!short_name}"
   fi
 }
@@ -718,7 +718,6 @@ declare -A LARP_RUNTIME_ALLOWLIST=(
   [LARP_RECORD_TOGGLE_GB]=1
   [LARP_REFLEX]=1
   [LARP_REFLEX_SLEEP]=1
-  [LARP_RELAUNCHED_FROM]=1
   [LARP_RESIDENCY_PRIORITY]=1
   [LARP_RESOLUTION]=1
   [LARP_RUMBLE_GAIN]=1
@@ -778,6 +777,9 @@ declare -A LARP_RUNTIME_ALLOWLIST=(
   [LARP_XMA_REFERENCE]=1
   [LARP_XMA_STREAMS]=1
 )
+
+# Internal relaunch handle for lifecycle::wait_for_previous; never inherit across fresh launches.
+unset LARP_RELAUNCHED_FROM
 
 while IFS= read -r larp_var; do
   [[ -n "$larp_var" ]] || continue
