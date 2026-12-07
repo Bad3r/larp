@@ -36,7 +36,6 @@ Set these in `~/.config/larp/linux.env` or in your shell environment. Unrecogniz
 | `LARP_KEEP_STEAM_MESA_CACHE` | `0` | Set `1` to keep Steam's `MESA_SHADER_CACHE_*` when launched via a Steam shortcut. |
 | `LARP_NIX_AUTO` | `0` | Set `1` so `linux/*.sh` automatically re-exec inside `nix develop "path:."` when tools are missing. |
 | `LARP_VKD3D_PROTON_DIR` | unset | Overrides the patched `vkd3d-proton` folder (`d3d12.dll` + `d3d12core.dll`) on AMD. On NVIDIA it installs a `vkd3d-proton` of your own from that folder; unset, NVIDIA keeps Proton's own. |
-| `LARP_FSR4_FG` | `0` | Set `1` (or `--fsr4-fg`) on AMD to enable FSR 4 frame generation (`FSR4_UPGRADE=1` + `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`). |
 | `VKD3D_FORCE_WAVE32` | `1` (on AMD) | Caps `WaveLaneCountMax` to `32` on Mesa RADV when using patched `vkd3d-proton`. |
 | `GLIBC_TUNABLES` | `glibc.pthread.rseq=0` | Disables `rseq` under Wine for thread stability. |
 | `DISABLE_LSFGVK` | `1` | Disables Lossless Scaling Vulkan layer interference unless explicitly overridden. |
@@ -75,8 +74,6 @@ All variables below are allowlisted in `linux/run.sh`. Short aliases from `larp-
 | `LARP_REFLEX` | `off`, `on`, `boost` | NVIDIA Reflex low-latency mode (`linux/run.sh` defaults to `boost` with DLSS). |
 | `LARP_FRAME_GENERATION` | `off`, `2x`, `3x`, `4x` | Frame generation multiplier (`linux/run.sh` defaults to `2x` when `nvngx_dlssg.dll` is present; set it empty, `LARP_FRAME_GENERATION=`, to choose it in the layer's menu instead). |
 | `LARP_FRAME_GENERATOR` | `dlss`, `fsr`, `mvfg`, `ditto` (or `1`..`4`) | Chooses the frame generation backend (`linux/run.sh` defaults to `dlss` with `nvngx_dlssg.dll`; set it empty to choose it in the layer's menu). A setting a variable fixes is locked in the menu. |
-| `LARP_FSR_FG_PROXY` | `0`, `1` (default `0`) | Wraps swap chain in AMD's frame generation swap chain when using FSR FG (short alias `FSR_FG_PROXY`). |
-| `LARP_FSR_SWAPCHAIN_VERSION` | string (default newest FSR 4) | Version selector for AMD FG swap chain under `LARP_FSR_FG_PROXY=1` (short alias `FSR_SWAPCHAIN_VERSION`). |
 
 ### Shaders, Ray Tracing, Storage & Diagnostics
 
@@ -84,10 +81,6 @@ All variables below are allowlisted in `linux/run.sh`. Short aliases from `larp-
 |---|---|---|
 | `LARP_PHONE_PHOTO_BACK` | `0`, `1` (default `1`) | Reads back `960x536` linear `R8G8B8A8_UNORM` render targets so saved Gallery and SMS photos are not black (short alias `PHONE_PHOTO_BACK`). |
 | `LARP_OWNED_DURABLES` | `none`, `<ID1>,<ID2>` | Xbox Store durable add-on IDs reported as licensed offline (short aliases `LARP_OWNED`, `OWNED_DURABLES`). |
-| `LARP_HEAP_FIRST_LANE` | `0`, `1` (`1` on RDNA 2, else `0`) | Pixel-shader `WaveReadLaneFirst` before view-heap clamp (part of shader cache key; short alias `HEAP_FIRST_LANE`). |
-| `LARP_HEAP_NONUNIFORM` | `default`, `on`/`1`, `off`/`0`/`none`, `<hash>,...` | Marks non-constant heap indices `NonUniformResourceIndex` (`3e28ebd6128bd351` on RDNA 2; part of shader cache key; short alias `HEAP_NONUNIFORM`). |
-| `LARP_MESH_COUNTS` | `exact` (unset by default) | Mesh shaders with `GS_ALLOC_REQ` declare requested output counts instead of maxima (short alias `MESH_COUNTS`). |
-| `LARP_RT_COPY_SRV` | `0`, `1` (default `0`) | Experimental AMD RDNA 2 ray-tracing triangle pool read-only SRV workaround under RADV (short alias `RT_COPY_SRV`). |
 | `LARP_SHADER_REPLACE` | `<dir>`, `0` | Directory containing compiled `.dxil` replacement shaders (`target/shader-replace/` built by `linux/build.sh`; do not point at raw `.hlsl` sources). |
 | `LARP_CACHE_GC` | `0`/`off`/`false`, `1` (default enabled) | Automatically prunes stale pipeline blobs, unused host folders, and old translated shader generations after a complete menu warm-up; set `0` to keep all old entries (short alias `CACHE_GC`). |
 | `LARP_DSTORAGE_STAGING_MB` | `16..512` (`128` in `run.sh`) | DirectStorage staging buffer size in MiB. |
