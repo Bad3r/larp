@@ -312,6 +312,21 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Visits every shader-visible view heap and its host backing.
+pub(crate) fn for_each_view_heap(mut f: impl FnMut(&Heap, &host::HostHeap)) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, ptr) in heaps.iter() {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` is read-locked
+        // (`Heap::drop` removes the entry under `SHADER_HEAPS.write()`).
+        let heap = unsafe { &*(ptr as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            f(heap, host);
+        }
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
