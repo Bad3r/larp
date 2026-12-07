@@ -842,7 +842,7 @@ fetch_streamline_dlls() {
 }
 
 # install_fetched_set <src> <dest> <stamp> <dll>...: copies the DLLs into <dest>
-# and stamps them. Other files in <dest> (amdxcffx64.dll for --fsr4-fg) stay.
+# and stamps them. Other files in <dest> stay.
 # Until the last copy lands, the stamp says "incomplete", which reads as stale.
 install_fetched_set() {
   local src="$1" dest="$2" stamp="$3" dll
