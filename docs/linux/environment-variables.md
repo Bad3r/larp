@@ -35,7 +35,7 @@ Set these in `~/.config/larp/linux.env` or in your shell environment. Unrecogniz
 | `SDL_JOYSTICK_DISABLE_UDEV` | `1` (in netns) | Watches `/dev/input` so hotplugged controllers reach Wine inside an isolated netns. |
 | `LARP_KEEP_STEAM_MESA_CACHE` | `0` | Set `1` to keep Steam's `MESA_SHADER_CACHE_*` when launched via a Steam shortcut. |
 | `LARP_NIX_AUTO` | `0` | Set `1` so `linux/*.sh` automatically re-exec inside `nix develop "path:."` when tools are missing. |
-| `LARP_VKD3D_PROTON_DIR` | unset | Overrides the patched `vkd3d-proton` folder (`d3d12.dll` + `d3d12core.dll`) on AMD. |
+| `LARP_VKD3D_PROTON_DIR` | unset | Overrides the patched `vkd3d-proton` folder (`d3d12.dll` + `d3d12core.dll`) on AMD. On NVIDIA it installs a `vkd3d-proton` of your own from that folder; unset, NVIDIA keeps Proton's own. |
 | `LARP_FSR4_FG` | `0` | Set `1` (or `--fsr4-fg`) on AMD to enable FSR 4 frame generation (`FSR4_UPGRADE=1` + `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`). |
 | `VKD3D_FORCE_WAVE32` | `1` (on AMD) | Caps `WaveLaneCountMax` to `32` on Mesa RADV when using patched `vkd3d-proton`. |
 | `GLIBC_TUNABLES` | `glibc.pthread.rseq=0` | Disables `rseq` under Wine for thread stability. |
