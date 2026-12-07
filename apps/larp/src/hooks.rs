@@ -123,6 +123,60 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
 }
 
+const TINT_LOOKUP_STEP: usize = 0x050E_B9D1;
+const TINT_LOOKUP_CAVE: usize = 0x055E_824D;
+const TINT_LOOKUP_EXIT: usize = 0x050E_B910;
+const TINT_LOOKUP_LOOP: usize = 0x050E_B80F;
+const TINT_LOOKUP_STOCK_STEP: [u8; 7] = [0xFF, 0xC0, 0xE9, 0x37, 0xFE, 0xFF, 0xFF]; // inc eax; jmp LOOP
+
+/// Builds the `(cave, step)` patch bytes for [`tint_lookup_exit`].
+fn tint_lookup_patch_bytes() -> (Vec<u8>, [u8; 7]) {
+    let rel = |from_end: usize, to: usize| ((to as i64 - from_end as i64) as i32).to_le_bytes();
+    let mut cave = vec![
+        0x4C, 0x8D, 0x1C, 0xC0, // lea r11, [rax + rax*8]
+        0x49, 0xC1, 0xE3, 0x04, // shl r11, 4
+        0xC4, 0xA1, 0x7A, 0x6F, 0x0C, 0x1A, // vmovdqu xmm1, [rdx + r11]
+        0xC5, 0x79, 0xD7, 0xD9, // vpmovmskb r11d, xmm1: one bit per empty (0x80) slot
+        0x45, 0x85, 0xDB, // test r11d, r11d
+        0x0F, 0x85, // jne EXIT
+    ];
+    cave.extend(rel(TINT_LOOKUP_CAVE + cave.len() + 4, TINT_LOOKUP_EXIT));
+    cave.extend([0xFF, 0xC0, 0xE9]); // inc eax; jmp LOOP
+    cave.extend(rel(TINT_LOOKUP_CAVE + cave.len() + 4, TINT_LOOKUP_LOOP));
+    let disp = rel(TINT_LOOKUP_STEP + 5, TINT_LOOKUP_CAVE);
+    let step = [0xE9, disp[0], disp[1], disp[2], disp[3], 0x90, 0x90];
+    (cave, step)
+}
+
+/// Lets the retail build's per-object tint lookup (`+0x50EB750`) give up
+/// when the object is not in the table. The title probes the table's
+/// 16-slot groups until it finds the key and never stops at an empty slot,
+/// so a missing key spins its render worker forever and no frame begins
+/// again. That happens when an object is still in a view's draw list after
+/// its entry was removed, as when the house repairs task completes. The
+/// probe's step to the next group (`+0x50EB9D1`) jumps to int3 padding
+/// (`+0x55E824D`), which returns through the function's own exit
+/// (`+0x50EB910`) if the group has an empty slot and steps on otherwise.
+/// The object then draws without its tint. Call before the title runs.
+pub fn tint_lookup_exit(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    let (cave, step) = tint_lookup_patch_bytes();
+    let padding = vec![0xCC; cave.len()];
+    // SAFETY: verified retail build hash, and no title code runs yet; both
+    // writes check the exact stock bytes first, and the padding is written
+    // before the jump into it.
+    let placed = unsafe {
+        larp_loader::patch(base + TINT_LOOKUP_CAVE, &padding, &cave)
+            .and_then(|()| larp_loader::patch(base + TINT_LOOKUP_STEP, &TINT_LOOKUP_STOCK_STEP, &step))
+    };
+    match placed {
+        Ok(()) => tracing::info!("hook: tint lookup returns on a missing key"),
+        Err(e) => tracing::warn!("hook: tint lookup not patched: {e}"),
+    }
+}
+
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
 /// them for (`larp_game::hooks::Hooks::constant_alignments`): a table's
@@ -3132,5 +3186,26 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
+    }
+
+    #[test]
+    fn tint_lookup_patch_bytes_encode_exact_branch_targets() {
+        let (cave, step) = super::tint_lookup_patch_bytes();
+        assert_eq!(cave.len(), 34);
+        assert_eq!(&cave[21..23], &[0x0F, 0x85]);
+        let jne_disp = i32::from_le_bytes(cave[23..27].try_into().unwrap());
+        assert_eq!((super::TINT_LOOKUP_CAVE as i64 + 27 + i64::from(jne_disp)) as usize, super::TINT_LOOKUP_EXIT);
+
+        assert_eq!(&cave[27..30], &[0xFF, 0xC0, 0xE9]);
+        let loop_disp = i32::from_le_bytes(cave[30..34].try_into().unwrap());
+        assert_eq!((super::TINT_LOOKUP_CAVE as i64 + 34 + i64::from(loop_disp)) as usize, super::TINT_LOOKUP_LOOP);
+
+        assert_eq!(step[0], 0xE9);
+        assert_eq!(&step[5..7], &[0x90, 0x90]);
+        let cave_disp = i32::from_le_bytes(step[1..5].try_into().unwrap());
+        assert_eq!((super::TINT_LOOKUP_STEP as i64 + 5 + i64::from(cave_disp)) as usize, super::TINT_LOOKUP_CAVE);
+
+        let stock_disp = i32::from_le_bytes(super::TINT_LOOKUP_STOCK_STEP[3..7].try_into().unwrap());
+        assert_eq!((super::TINT_LOOKUP_STEP as i64 + 7 + i64::from(stock_disp)) as usize, super::TINT_LOOKUP_LOOP);
     }
 }
