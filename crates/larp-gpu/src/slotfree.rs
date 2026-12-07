@@ -82,6 +82,8 @@ struct Queue {
     /// Advancing this cursor avoids rescanning thousands of already-stamped
     /// entries on every `defer` / `send`.
     stamped: usize,
+    /// Set of handles currently queued in `entries`.
+    waiting: Option<std::collections::HashSet<u64>>,
 }
 
 impl Queue {
@@ -89,10 +91,12 @@ impl Queue {
         Self {
             entries: VecDeque::new(),
             stamped: 0,
+            waiting: None,
         }
     }
 
     fn push(&mut self, slot: u64, frame: u64) {
+        self.waiting.get_or_insert_with(Default::default).insert(slot);
         self.entries.push_back(Waiting { slot, frame, stamp: 0 });
     }
 
@@ -122,6 +126,9 @@ impl Queue {
             let was_stamped = w.stamp != 0;
             early += u64::from(over && (!was_stamped || finished < w.stamp));
             waited_frames += frame.saturating_sub(w.frame);
+            if let Some(waiting) = self.waiting.as_mut() {
+                waiting.remove(&w.slot);
+            }
             ready.push(w.slot);
             self.entries.pop_front();
             if was_stamped {
@@ -155,16 +162,30 @@ const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
-static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// Whether the `desc_view_pool_free` detour is placed.
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
+/// Whether the slot at `slot` (its record's address) is currently held back
+/// from the title's view pool waiting for in-flight submissions.
+pub(crate) fn is_held(slot: u64) -> bool {
+    if !HAS_WAITING.load(Acquire) {
+        return false;
+    }
+    QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .waiting
+        .as_ref()
+        .is_some_and(|w| w.contains(&slot))
+}
 
 /// Diagnostics: whether the slot at `slot` (its record's address) waits
 /// here for its push.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn waits(slot: u64) -> bool {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+    is_held(slot)
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
@@ -187,8 +208,6 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -252,12 +271,6 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        for &slot in &ready {
-            w.remove(&slot);
-        }
-    }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
@@ -280,9 +293,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
     #[cfg(feature = "diagnostics")]
-    if PUSH.load(Relaxed) != 0
-        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
-    {
+    if active() && is_held(handle) {
         FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
         if !buffer {
             let what = what();
@@ -487,6 +498,29 @@ mod tests {
         assert_eq!(got.1, 5);
         assert_eq!(fast.stamped, LIMIT - 5);
         check_invariant(&fast, &reference);
+    }
+
+    #[test]
+    fn queue_waiting_tracks_pushed_and_released_slots() {
+        let mut q = Queue::new();
+        q.push(0x2000, 10);
+        q.push(0x2020, 10);
+        q.push(0x2040, 12);
+        assert!(q.waiting.as_ref().is_some_and(|w| w.contains(&0x2000) && w.contains(&0x2020) && w.contains(&0x2040)));
+
+        // At frame 13, 0x2000 and 0x2020 get stamped with stamp = 5 (unfinished at finished = 4).
+        let (ready, _, _) = q.take_ready(13, 5, 4);
+        assert!(ready.is_empty());
+        assert!(q.waiting.as_ref().is_some_and(|w| w.contains(&0x2000) && w.contains(&0x2020) && w.contains(&0x2040)));
+
+        // Once finished >= 5, only 0x2000 and 0x2020 are released; 0x2040 remains waiting until frame 15.
+        let (ready, _, _) = q.take_ready(13, 5, 5);
+        assert_eq!(ready, vec![0x2000, 0x2020]);
+        assert!(q.waiting.as_ref().is_some_and(|w| !w.contains(&0x2000) && !w.contains(&0x2020) && w.contains(&0x2040)));
+
+        let (ready, _, _) = q.take_ready(15, 6, 6);
+        assert_eq!(ready, vec![0x2040]);
+        assert!(q.waiting.as_ref().is_some_and(|w| w.is_empty()));
     }
 
     #[test]
