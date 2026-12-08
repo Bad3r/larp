@@ -569,7 +569,9 @@ declare -A LARP_RUNTIME_ALLOWLIST=(
   [LARP_ALIAS_SHARE]=1
   [LARP_ALLOW_NO_RT]=1
   [LARP_AMD_GLASS_PREPASS]=1
+  [LARP_APU_KEEP]=1
   [LARP_ASK_WHY]=1
+  [LARP_AUDIO_FREE_LATE]=1
   [LARP_AUDIO_LOCK]=1
   [LARP_BCPACK_OLD_BC7]=1
   [LARP_BORDERLESS_COMPOSED]=1
@@ -788,6 +790,7 @@ declare -A LARP_RUNTIME_ALLOWLIST=(
   [LARP_XMA_PRIORITY]=1
   [LARP_XMA_REFERENCE]=1
   [LARP_XMA_STREAMS]=1
+  [LARP_XMEM_BOUNDS]=1
 )
 
 # Internal relaunch handle for lifecycle::wait_for_previous; never inherit across fresh launches.
