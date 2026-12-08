@@ -563,14 +563,14 @@ fn zero_loop_run(rax: u64, limit: u64, max: u64) -> Run {
 #[derive(Debug, Clone, Copy)]
 struct Regions {
     /// Start, end, answers left (0: the slot is empty).
-    slots: [(u64, u64, u32); 4],
+    slots: [(u64, u64, u32); 32],
     /// The slot the next region takes.
     next: usize,
 }
 
 impl Regions {
     const EMPTY: Regions = Regions {
-        slots: [(0, 0, 0); 4],
+        slots: [(0, 0, 0); 32],
         next: 0,
     };
 
@@ -703,6 +703,22 @@ pub(crate) fn configure() {
     }
 }
 
+/// Snapshot of software-emulated Zen 2 instruction counters:
+/// `[emulated_count, virtual_query_count, zeroed_bytes]`.
+#[cfg(windows)]
+pub fn stats() -> [u64; 3] {
+    [
+        EMULATED.load(Relaxed),
+        QUERIES.load(Relaxed),
+        ZEROED.load(Relaxed),
+    ]
+}
+
+#[cfg(not(windows))]
+pub fn stats() -> [u64; 3] {
+    [0, 0, 0]
+}
+
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
 /// processor has and this one may lack. Returns -1
 /// (`EXCEPTION_CONTINUE_EXECUTION`) when it did, `ctx` then holding the
@@ -745,9 +761,9 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     }
     let (name, bit) = op.kind();
     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
-        tracing::debug!(
+        tracing::info!(
             at = format_args!("{rip:#x}"),
-            "console instruction: emulating {name}"
+            "console_insn: emulating unpatched {name} via #UD"
         );
     }
     if let Some(kind) = BY_KIND.get(op.tally()) {
@@ -756,7 +772,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
     if count >= REPORT_FROM && count.is_power_of_two() {
         let kind = |i: usize| BY_KIND.get(i).map_or(0, |k| k.load(Relaxed));
-        tracing::debug!(
+        tracing::info!(
             emulated = count,
             clzero = kind(0),
             monitorx = kind(1),
@@ -767,7 +783,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             wait_sites_full = SITES_FULL.load(Relaxed),
             memory_queries = QUERIES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
-            "console instructions"
+            "console_insn: software #UD emulation count"
         );
     }
     -1
