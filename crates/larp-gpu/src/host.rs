@@ -1459,6 +1459,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
+                background_thread();
                 #[cfg(windows)]
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -2163,9 +2164,19 @@ pub fn on_every_report(report: fn()) {
 /// the title's threads run).
 static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
 
+/// What each of the layer's non-frame background threads (COM reaper, pipeline
+/// blob writer, stall/watchdog helpers, caption updater) calls first so hybrid
+/// placement can keep them on efficiency cores without preempting P-cores.
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+
 /// Sets what each of the layer's frame threads calls first.
 pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
+}
+
+/// Sets what each of the layer's non-frame background threads calls first.
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
 }
 
 /// Called first by each of the layer's frame threads: the relay, its
@@ -2175,6 +2186,14 @@ pub fn on_frame_thread(start: fn()) {
 /// it.
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
+        start();
+    }
+}
+
+/// Called first by non-frame background threads so hybrid CPUs can run them
+/// on efficiency cores away from frame-critical work.
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
         start();
     }
 }
@@ -14466,6 +14485,7 @@ impl Meter {
             let _ = std::thread::Builder::new()
                 .name("larp-caption".into())
                 .spawn(|| {
+                    background_thread();
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
                         match next {
