@@ -88,6 +88,8 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
    ./linux/run.sh /path/to/game/game_scarlett_master.exe
    ```
 
+   Pass `--log-level warn` to show only warnings and errors from LARP tracing. The flag overrides `LARP_LOG` for this launch. Use a diagnostics build for `debug` or `trace` output.
+
    Full output is written to timestamped `logs/play-YYYYMMDD-HHMMSS.log` (symlinked at `play.log`) inside your data directory and streamed to the terminal (`--no-tail` disables streaming; `--dry-run` skips `--execute`). On non-zero exit, `linux/run.sh` prints key error lines and actionable hints.
 
 ---
@@ -117,7 +119,7 @@ Once configured, you can start the game simply with:
 |---|---|---|
 | [`linux/build.sh`](../../linux/build.sh) | `--install-toolchain`, `--check-deps`, `--diag`, `--tracy` | Cross-compiles `larp.exe` (`x86_64-pc-windows-msvc`) and compiles `85` `.dxil` replacement shaders. |
 | [`linux/setup.sh`](../../linux/setup.sh) | `--check`, `--non-interactive`, `--accept-d3dcompiler-license`, `--accept-vcredist-license`, `--accept-dlss-license`, `--accept-fsr-license`, `--accept-streamline-license`, `--accept-dxil-license`, `--accept-dbghelp-license`, `--accept-pix-license`, `--accept-debug-licenses`, `--d3dcompiler <path>`, `--vcredist-dir <dir>`, `--dlss-dir <dir>`, `--dxil <path>`, `--dbghelp <path>`, `--pix-dir <dir>`, `--skip-*`, `--force-*` | Walks through `~/.config/larp/linux.env`, initializes the Proton prefix, and installs opt-in `d3dcompiler_47.dll`, VC++ 2015–2022 DLLs, debugging DLLs, NVIDIA DLSS DLLs, AMD FSR DLLs, and NVIDIA Streamline. |
-| [`linux/run.sh`](../../linux/run.sh) | `--dry-run`, `--print-env`, `--setup`, `--rebuild`, `--no-netns`, `--no-tail`, `--gpu auto\|nvidia\|amd`, `--profile release\|diag\|tracy`, `-- <larp args>` | Launches `larp.exe` under `umu-run` with isolated netns, GPU defaults, and failure diagnostics. |
+| [`linux/run.sh`](../../linux/run.sh) | `--dry-run`, `--print-env`, `--setup`, `--rebuild`, `--no-netns`, `--no-tail`, `--gpu auto\|nvidia\|amd`, `--profile release\|diag\|tracy`, `--log-level <level>`, `-- <larp args>` | Launches `larp.exe` under `umu-run` with isolated netns, GPU defaults, and failure diagnostics. |
 
 ### Which build runs
 
