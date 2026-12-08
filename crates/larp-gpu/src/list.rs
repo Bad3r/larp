@@ -3019,6 +3019,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            transfer_stats: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
