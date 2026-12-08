@@ -301,7 +301,10 @@ struct State {
     by_system: crate::host::FastMap<usize, Vec<u64>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
-    resting: VecDeque<(u64, Rest)>,
+    resting: VecDeque<(u64, u64, Rest)>,
+    /// True between `take` draining copies for `Host` and `finish_send`
+    /// reporting the pieces copy-queue fence value they received.
+    sending_copies: bool,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<PendingCopy>,
     bytes: u64,
@@ -319,6 +322,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
+static NEXT_REST_COPY: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -356,16 +360,30 @@ impl State {
         found
     }
 
-    /// What waited for submissions that have now finished is free again.
-    /// Returns detached buffers/spans so the caller drops them outside `STATE`.
+    /// What waited for submissions and pieces copy-queue batches that have now
+    /// finished is free again. Returns detached buffers/spans so the caller
+    /// drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
-        self.settle_at(crate::host::submissions().1)
+        let finished = crate::host::submissions().1;
+        if self.resting.front().is_none_or(|r| r.0 > finished) {
+            return Vec::new();
+        }
+        self.settle_at_with_copies(finished, crate::host::copy_completed_pieces())
     }
 
+    #[cfg(test)]
     fn settle_at(&mut self, finished: u64) -> Vec<SettledDrop> {
+        self.settle_at_with_copies(finished, u64::MAX)
+    }
+
+    fn settle_at_with_copies(&mut self, finished: u64, pieces_done: u64) -> Vec<SettledDrop> {
         let mut dropped = Vec::new();
-        while self.resting.front().is_some_and(|r| r.0 <= finished) {
-            let Some((_, rest)) = self.resting.pop_front() else { break };
+        while self
+            .resting
+            .front()
+            .is_some_and(|r| r.0 <= finished && r.1 <= pieces_done)
+        {
+            let Some((_, _, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
@@ -395,7 +413,7 @@ impl State {
                 }
             }
         }
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        update_next_rest(&self.resting);
         dropped
     }
 
@@ -527,10 +545,20 @@ impl State {
     /// of the views the title made of it end
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
-        self.release_at(address, crate::host::submissions().0);
+        let after_pieces_copy = if self.sending_copies {
+            u64::MAX
+        } else {
+            crate::host::copy_sent_pieces()
+        };
+        self.release_at_with_copies(address, crate::host::submissions().0, after_pieces_copy);
     }
 
+    #[cfg(test)]
     fn release_at(&mut self, address: u64, started: u64) {
+        self.release_at_with_copies(address, started, 0);
+    }
+
+    fn release_at_with_copies(&mut self, address: u64, started: u64, after_pieces_copy: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
@@ -565,8 +593,8 @@ impl State {
         }
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        self.resting.push_back((started, after_pieces_copy, rest));
+        update_next_rest(&self.resting);
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -902,21 +930,60 @@ fn release_room(len: u64) {
     }
 }
 
-/// The copies waiting for the submission about to start (`Host::pieces_send`,
-/// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    let finished = crate::host::submissions().1;
-    if !HAS_COPIES.load(Ordering::Acquire) && NEXT_REST.load(Ordering::Acquire) > finished {
-        return Vec::new();
-    }
-    take_at(finished)
+fn update_next_rest(resting: &VecDeque<(u64, u64, Rest)>) {
+    let (next_sub, next_copy) = resting.front().map_or((u64::MAX, u64::MAX), |r| (r.0, r.1));
+    NEXT_REST.store(next_sub, Ordering::Release);
+    NEXT_REST_COPY.store(next_copy, Ordering::Release);
 }
 
+/// The copies waiting for the submission about to start, settled against
+/// `finished` and `copy_completed_pieces`.
+pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+    let finished = crate::host::submissions().1;
+    let has_copies = HAS_COPIES.load(Ordering::Acquire);
+    let next_sub = NEXT_REST.load(Ordering::Acquire);
+    if !has_copies && next_sub > finished {
+        return Vec::new();
+    }
+    let pieces_done = if next_sub <= finished {
+        crate::host::copy_completed_pieces()
+    } else {
+        0
+    };
+    if !has_copies && NEXT_REST_COPY.load(Ordering::Acquire) > pieces_done {
+        return Vec::new();
+    }
+    take_with(finished, pieces_done, true)
+}
+
+/// Completes a `take()` once `Host::drain_copies_for` has submitted its
+/// batches on the pieces copy queue and knows the fence value `pieces_fence`.
+pub(crate) fn finish_send(pieces_fence: u64) {
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return };
+    s.sending_copies = false;
+    for r in s.resting.iter_mut().rev() {
+        if r.1 != u64::MAX {
+            break;
+        }
+        r.1 = pieces_fence;
+    }
+    update_next_rest(&s.resting);
+}
+
+#[cfg(test)]
 fn take_at(finished: u64) -> Vec<crate::host::CopyUp> {
+    take_with(finished, u64::MAX, false)
+}
+
+fn take_with(finished: u64, pieces_done: u64, mark_sending: bool) -> Vec<crate::host::CopyUp> {
     let mut g = state();
     let Some(s) = g.as_mut() else { return Vec::new() };
-    let settled_drop = s.settle_at(finished);
+    let settled_drop = s.settle_at_with_copies(finished, pieces_done);
     let pending = std::mem::take(&mut s.copies);
+    if mark_sending && !pending.is_empty() {
+        s.sending_copies = true;
+    }
     HAS_COPIES.store(false, Ordering::Release);
     let taken_bytes: u64 = pending
         .iter()
@@ -1685,6 +1752,7 @@ mod tests {
             *state() = None;
             HAS_COPIES.store(false, Ordering::Release);
             NEXT_REST.store(u64::MAX, Ordering::Release);
+            NEXT_REST_COPY.store(u64::MAX, Ordering::Release);
             RANGE[0].store(0, Relaxed);
             RANGE[1].store(0, Relaxed);
         }
@@ -1875,6 +1943,72 @@ mod tests {
             assert_eq!(NEXT_REST.load(Ordering::Acquire), u64::MAX);
             let free = s.buffers.get(&0).and_then(|b| b.free.as_ref()).expect("free map");
             assert_eq!(free, &BTreeMap::from([(0, UNITS)]), "units must be freed once FINISHED >= started");
+        }
+    }
+
+    #[test]
+    fn release_waits_for_both_submission_finish_and_pieces_copy_fence() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = StateResetGuard::new();
+
+        let address = {
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            let (address, _buf_res) = seed_large_piece(s, 0x1_0000_0000, 0, 4, 1, 0x2000_0000, 0x3000_0000);
+            s.copies.push(PendingCopy {
+                address,
+                id: 1,
+                copy: crate::host::CopyUp {
+                    class: crate::host::CopyClass::Pieces,
+                    to: dummy_resource(),
+                    from: dummy_resource(),
+                    offset: 0,
+                    at: 0,
+                    len: 1024,
+                },
+            });
+            HAS_COPIES.store(true, Ordering::Release);
+            address
+        };
+
+        // Host take marks `sending_copies = true` until `finish_send` supplies the fence.
+        let taken = take_with(9, 0, true);
+        assert_eq!(taken.len(), 1);
+
+        {
+            let mut g = state();
+            let s = g.as_mut().expect("state initialized");
+            s.release(address);
+            let started_at = 10u64;
+            s.resting.front_mut().expect("resting entry").0 = started_at;
+            update_next_rest(&s.resting);
+            assert_eq!(NEXT_REST.load(Ordering::Acquire), started_at);
+            assert_eq!(NEXT_REST_COPY.load(Ordering::Acquire), u64::MAX);
+            // Must not settle while `finish_send` has not supplied the copy fence.
+            assert!(s.settle_at_with_copies(started_at, 100).is_empty());
+            assert_eq!(s.resting.len(), 1);
+        }
+
+        // `finish_send(7)` resolves the pending copy fence on the resting entry.
+        finish_send(7);
+        assert_eq!(NEXT_REST_COPY.load(Ordering::Acquire), 7);
+
+        {
+            let mut g = state();
+            let s = g.as_mut().expect("state initialized");
+            let started_at = s.resting.front().expect("resting entry").0;
+            assert_eq!(started_at, 10);
+            // Submission finished, copy fence 6 < 7: still resting.
+            assert!(s.settle_at_with_copies(started_at, 6).is_empty());
+            assert_eq!(s.resting.len(), 1);
+            // Copy fence reached 7, submission 9 < 10: still resting.
+            assert!(s.settle_at_with_copies(started_at - 1, 7).is_empty());
+            assert_eq!(s.resting.len(), 1);
+            // Both submission and copy fence reached: settles cleanly.
+            assert!(s.settle_at_with_copies(started_at, 7).is_empty());
+            assert!(s.resting.is_empty());
+            assert_eq!(NEXT_REST.load(Ordering::Acquire), u64::MAX);
+            assert_eq!(NEXT_REST_COPY.load(Ordering::Acquire), u64::MAX);
         }
     }
 
