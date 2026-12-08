@@ -70,13 +70,16 @@ opt-level = 2
 debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into
 # `larp-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+lto = "thin"
+codegen-units = 16
 
 # The profiling build: release code generation plus the `tracy` feature
 # (`cargo build --profile tracy -p larp --features tracy`), in its own
