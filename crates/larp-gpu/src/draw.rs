@@ -8,7 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -339,22 +339,22 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     for heap in &heaps {
         assert!(!list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
     }
-    let host_pointers: Vec<usize> = heaps
+    let host_ids: Vec<u64> = heaps
         .iter()
-        .map(|heap| std::ptr::from_ref(heap.host().unwrap()) as usize)
+        .map(|heap| heap.host().unwrap().id())
         .collect();
     {
         let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = guard.get_or_insert_with(Default::default);
-        for &at in &host_pointers {
-            picks.entry(at).or_insert_with(Picks::default);
+        for &id in &host_ids {
+            picks.entry(id).or_insert_with(Picks::default);
         }
     }
     drop(heaps);
     let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-    for &at in &host_pointers {
+    for &id in &host_ids {
         assert!(
-            !guard.as_ref().is_some_and(|picks| picks.contains_key(&at)),
+            !guard.as_ref().is_some_and(|picks| picks.contains_key(&id)),
             "a destroyed heap's picks must go"
         );
     }
@@ -1674,12 +1674,52 @@ pub(crate) static HEAP_SWEEP_FOUND: [AtomicU64; 5] = [const { AtomicU64::new(0) 
 #[cfg(feature = "diagnostics")]
 const SWEEP_PASSES: usize = 16;
 
+trait PickTarget: Clone {
+    fn copy_key(&self) -> usize;
+    fn is_ranged(&self) -> bool;
+    fn is_only_held(&self) -> bool;
+    fn is_uploaded_object(&self) -> bool;
+    fn has_open_write_lock(&self) -> bool;
+    fn buffer_raw(&self) -> usize;
+    fn offset(&self, address: u64) -> u64;
+}
+
+impl PickTarget for std::sync::Arc<crate::shadow::Shadow> {
+    fn copy_key(&self) -> usize {
+        std::sync::Arc::as_ptr(self) as usize
+    }
+
+    fn is_ranged(&self) -> bool {
+        self.fed() || self.pieces_buffer()
+    }
+
+    fn is_only_held(&self) -> bool {
+        self.only_held()
+    }
+
+    fn is_uploaded_object(&self) -> bool {
+        self.uploaded()
+    }
+
+    fn has_open_write_lock(&self) -> bool {
+        crate::shadow::Shadow::has_open_write_lock(self)
+    }
+
+    fn buffer_raw(&self) -> usize {
+        self.buffer.as_raw() as usize
+    }
+
+    fn offset(&self, address: u64) -> u64 {
+        crate::shadow::Shadow::offset(self, address)
+    }
+}
+
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
-struct Picked<T = crate::shadow::Shadow> {
+struct Picked<S = std::sync::Arc<crate::shadow::Shadow>> {
     /// The host copy the slot's view reads and the range `[from, to)` it
     /// reads there; none while its memory has no copy.
-    copy: Option<(std::sync::Arc<T>, u64, u64)>,
+    copy: Option<(S, u64, u64)>,
     /// The title memory whose host copies decide `copy`
     /// (`descriptor::host::buffer_copy_watched`).
     watch: (u64, u64),
@@ -1687,31 +1727,21 @@ struct Picked<T = crate::shadow::Shadow> {
     entry: Option<u32>,
 }
 
-impl<T> Picked<T> {
-    fn same(&self, other: &Self) -> bool {
-        self.entry == other.entry
-            && self.watch == other.watch
-            && match (&self.copy, &other.copy) {
-                (None, None) => true,
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
-                _ => false,
-            }
-    }
-}
-
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
-struct Picks<T = crate::shadow::Shadow> {
+struct Picks<S = std::sync::Arc<crate::shadow::Shadow>> {
     passes: u64,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
-    /// views (`descriptor::ended_count`) the last pass began at.
+    /// views (`descriptor::ended_count`) the last pass began at, plus
+    /// `bufobj::opened()`.
     seq: u64,
     ended: u64,
+    opened: u64,
     /// Where the sweep's next share begins.
     #[cfg(feature = "diagnostics")]
     cursor: u32,
-    slots: crate::host::FastMap<u32, Picked<T>>,
+    slots: crate::host::FastMap<u32, Picked<S>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
@@ -1721,29 +1751,85 @@ struct Picks<T = crate::shadow::Shadow> {
     /// refreshes each copy over the span its views cover, and working the
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
-    spans: crate::host::FastMap<usize, Span<T>>,
+    spans: crate::host::FastMap<usize, Span<S>>,
+    /// `spans` keys whose shadow backs an uploaded buffer object (`bufobj`),
+    /// visited when `bufobj::opened()` advances even if no descriptor changed.
+    uploaded_spans: crate::host::FastSet<usize>,
     /// The slots whose view reads a copy.
     views: u32,
-    /// Cached snapshot of `(shadow, min_from, max_to)` for every entry in
-    /// `spans`. Adding/removing a copy or moving an outer endpoint clears
-    /// the cache immediately. A pass already using the old slice owns its own reference.
-    published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// Maps `shadow.buffer.as_raw() as usize` to the `spans` key for
+    /// `only_held()` copies currently referenced by slots in this heap.
+    by_buffer: crate::host::FastMap<usize, usize>,
+    /// Copy spans deferred while the heap was unbound or being recorded, kept so
+    /// the next bound submission still runs `refresh_for_heap` (including
+    /// non-owned refreshes and `note_open_use` on `only_held` buffers).
+    pending_bound: crate::host::FastMap<usize, (S, u64, u64)>,
+    /// Cached immutable snapshot of `only_held()` buffer dependencies, queried
+    /// lock-free outside [`HEAP_PICKS`].
+    lookup: std::sync::Arc<HeapLookup>,
+    /// Host buffer raw pointers added, changed, or removed since `lookup` was updated.
+    dirty_buffers: crate::host::FastSet<usize>,
+    /// Shared refresh bounds. Taking or putting a slot invalidates this
+    /// snapshot as soon as a copy or its outer bounds change.
+    published: Option<Arc<[(S, u64, u64)]>>,
 }
 
-impl<T> Default for Picks<T> {
+enum PassSpans<S> {
+    Shared(Arc<[(S, u64, u64)]>),
+    Owned(Vec<(S, u64, u64)>),
+}
+
+impl<S> std::ops::Deref for PassSpans<S> {
+    type Target = [(S, u64, u64)];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(spans) => spans,
+            Self::Owned(spans) => spans,
+        }
+    }
+}
+
+impl<S> Default for Picks<S> {
     fn default() -> Self {
         Self {
             passes: 0,
             seq: 0,
             ended: 0,
+            opened: u64::MAX,
             #[cfg(feature = "diagnostics")]
             cursor: 0,
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
             spans: Default::default(),
+            uploaded_spans: Default::default(),
             views: 0,
+            by_buffer: Default::default(),
+            pending_bound: Default::default(),
+            lookup: Default::default(),
+            dirty_buffers: Default::default(),
             published: None,
+        }
+    }
+}
+
+/// Immutable snapshot of a view heap's `only_held()` buffer dependencies,
+/// queried outside [`HEAP_PICKS`].
+#[derive(Clone, Default)]
+struct HeapLookup {
+    /// `None` means whole-buffer match (non-ranged `only_held()` shadow);
+    /// `Some(ranges)` means sorted disjoint `[start, end)` host-buffer ranges,
+    /// shared across snapshots when a buffer's intervals are unchanged.
+    by_buffer: crate::host::FastMap<usize, Option<std::sync::Arc<[(u64, u64)]>>>,
+}
+
+impl HeapLookup {
+    fn meets(&self, buf_raw: usize, start: u64, end: u64) -> bool {
+        match self.by_buffer.get(&buf_raw) {
+            None => false,
+            Some(None) => true,
+            Some(Some(ranges)) => meets(ranges, (start, end)),
         }
     }
 }
@@ -1751,12 +1837,94 @@ impl<T> Default for Picks<T> {
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
-struct Span<T = crate::shadow::Shadow> {
-    shadow: std::sync::Arc<T>,
+struct Span<S = std::sync::Arc<crate::shadow::Shadow>> {
+    shadow: S,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
     min_from: u64,
     max_to: u64,
+    /// Exact `(from, to)` title-address intervals with reference counts for
+    /// ranged `only_held()` copies (`fed` heap, `pieces`).
+    intervals: std::collections::BTreeMap<(u64, u64), u32>,
+    /// Coalesced host-buffer `[start, end)` byte intervals built lazily from
+    /// `intervals` and shared across [`HeapLookup`] snapshots while clean.
+    joined_offsets: Option<std::sync::Arc<[(u64, u64)]>>,
+    joined_dirty: bool,
+}
+
+impl Span {
+    fn add_interval(
+        intervals: &mut std::collections::BTreeMap<(u64, u64), u32>,
+        dirty: &mut bool,
+        from: u64,
+        to: u64,
+    ) {
+        if to > from {
+            let count = intervals.entry((from, to)).or_default();
+            if *count == 0 {
+                *dirty = true;
+            }
+            *count += 1;
+        }
+    }
+
+    fn remove_interval(
+        intervals: &mut std::collections::BTreeMap<(u64, u64), u32>,
+        dirty: &mut bool,
+        from: u64,
+        to: u64,
+    ) {
+        if let std::collections::btree_map::Entry::Occupied(mut e) = intervals.entry((from, to)) {
+            *e.get_mut() -= 1;
+            if *e.get() == 0 {
+                e.remove();
+                *dirty = true;
+            }
+        }
+    }
+
+    fn ensure_joined_offsets<'a>(
+        intervals: &std::collections::BTreeMap<(u64, u64), u32>,
+        joined_offsets: &'a mut Option<std::sync::Arc<[(u64, u64)]>>,
+        dirty: &mut bool,
+        mut to_offset: impl FnMut(u64, u64) -> (u64, u64),
+    ) -> &'a std::sync::Arc<[(u64, u64)]> {
+        if *dirty || joined_offsets.is_none() {
+            // `intervals` is already sorted by key, so a monotone `to_offset`
+            // allows single-pass coalescing into `merged` without a temp sort buffer.
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for &(from, to) in intervals.keys() {
+                let (start, end) = to_offset(from, to);
+                if end <= start {
+                    continue;
+                }
+                if let Some(last) = merged.last_mut() {
+                    debug_assert!(start >= last.0, "ensure_joined_offsets requires monotone to_offset");
+                    if start <= last.1 {
+                        last.1 = last.1.max(end);
+                        continue;
+                    }
+                }
+                merged.push((start, end));
+            }
+            *joined_offsets = Some(std::sync::Arc::from(merged));
+            *dirty = false;
+        }
+        joined_offsets.as_ref().expect("populated above")
+    }
+
+    #[cfg(test)]
+    fn meets_offsets_with(
+        intervals: &std::collections::BTreeMap<(u64, u64), u32>,
+        joined_offsets: &mut Option<std::sync::Arc<[(u64, u64)]>>,
+        dirty: &mut bool,
+        start: u64,
+        end: u64,
+        to_offset: impl FnMut(u64, u64) -> (u64, u64),
+    ) -> bool {
+        let joined = Self::ensure_joined_offsets(intervals, joined_offsets, dirty, to_offset);
+        meets(joined, (start, end))
+    }
 }
 
 /// Monotonic per-frame gate for [`State::heap_buffers`]: `0` means no pass has
@@ -1774,17 +1942,17 @@ fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies — the stale state is the worse half of the bug.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<u64, Picks>>> =
     std::sync::Mutex::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
 pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
-    forget_heap_at(std::ptr::from_ref(host) as usize);
+    forget_heap_id(host.id());
 }
 
-/// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
-fn forget_heap_at(host_ptr: usize) {
+/// [`forget_heap`] by the monotonic heap ID `heap_buffers` keys `Picks` by.
+fn forget_heap_id(heap_id: u64) {
     // Take the entry out under the lock and drop it after: a large view
     // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s,
     // and every recording thread passes through this mutex.
@@ -1792,45 +1960,94 @@ fn forget_heap_at(host_ptr: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
-        .and_then(|kept| kept.remove(&host_ptr));
+        .and_then(|kept| kept.remove(&heap_id));
     drop(gone);
 }
 
-impl<T> Picks<T> {
-    fn take(&mut self, slot: u32) -> Option<Picked<T>> {
+impl<S: PickTarget> Picks<S> {
+    fn replace(&mut self, slot: u32, now: Option<Picked<S>>) {
+        if let Some(next) = now {
+            let same_copy = self.slots.get(&slot).is_some_and(|prev| {
+                match (prev.copy.as_ref(), next.copy.as_ref()) {
+                    (None, None) => true,
+                    (Some((sa, fa, ta)), Some((sb, fb, tb))) => {
+                        sa.copy_key() == sb.copy_key() && fa == fb && ta == tb
+                    }
+                    _ => false,
+                }
+            });
+            if same_copy {
+                let prev = self.slots.get_mut(&slot).expect("checked above");
+                if prev.watch == next.watch && prev.entry == next.entry {
+                    return;
+                }
+                if prev.entry != next.entry {
+                    if let Some(entry) = prev.entry {
+                        self.by_entry.remove(&(entry, slot));
+                    }
+                    if let Some(entry) = next.entry {
+                        self.by_entry.insert((entry, slot));
+                    }
+                    prev.entry = next.entry;
+                }
+                if prev.watch != next.watch {
+                    if let Some(at) = self.by_watch.get_mut(&prev.watch) {
+                        at.remove(&slot);
+                        if at.is_empty() {
+                            self.by_watch.remove(&prev.watch);
+                        }
+                    }
+                    self.by_watch.entry(next.watch).or_default().insert(slot);
+                    prev.watch = next.watch;
+                }
+                return;
+            }
+            self.take(slot);
+            self.put(slot, next);
+        } else {
+            self.take(slot);
+        }
+    }
+
+    fn take(&mut self, slot: u32) -> Option<Picked<S>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
         }
         if let Some((shadow, from, to)) = &was.copy {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let key = shadow.copy_key();
             if let Some(span) = self.spans.get_mut(&key) {
-                let mut from_removed = false;
-                if let Some(n) = span.from.get_mut(from) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.from.remove(from);
-                        from_removed = true;
+                for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
+                    if let Some(n) = ends.get_mut(at) {
+                        *n -= 1;
+                        if *n == 0 {
+                            ends.remove(at);
+                        }
                     }
                 }
-                let mut to_removed = false;
-                if let Some(n) = span.to.get_mut(to) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.to.remove(to);
-                        to_removed = true;
+                if span.shadow.is_ranged() {
+                    Span::remove_interval(&mut span.intervals, &mut span.joined_dirty, *from, *to);
+                    if span.joined_dirty && span.shadow.is_only_held() {
+                        self.dirty_buffers.insert(span.shadow.buffer_raw());
                     }
                 }
                 if span.from.is_empty() {
+                    if span.shadow.is_only_held() {
+                        let buf_raw = span.shadow.buffer_raw();
+                        self.by_buffer.remove(&buf_raw);
+                        self.dirty_buffers.insert(buf_raw);
+                    }
+                    self.pending_bound.remove(&key);
+                    self.uploaded_spans.remove(&key);
                     self.spans.remove(&key);
                     self.published = None;
                 } else {
-                    if from_removed && *from == span.min_from {
-                        span.min_from = *span.from.keys().next().unwrap();
+                    if *from == span.min_from && !span.from.contains_key(from) {
+                        span.min_from = *span.from.first_key_value().unwrap().0;
                         self.published = None;
                     }
-                    if to_removed && *to == span.max_to {
-                        span.max_to = *span.to.keys().next_back().unwrap();
+                    if *to == span.max_to && !span.to.contains_key(to) {
+                        span.max_to = *span.to.last_key_value().unwrap().0;
                         self.published = None;
                     }
                 }
@@ -1846,33 +2063,54 @@ impl<T> Picks<T> {
         Some(was)
     }
 
-    fn put(&mut self, slot: u32, picked: Picked<T>) {
+    fn put(&mut self, slot: u32, picked: Picked<S>) {
         if let Some(entry) = picked.entry {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if let Some(span) = self.spans.get_mut(&key) {
-                *span.from.entry(*from).or_default() += 1;
-                *span.to.entry(*to).or_default() += 1;
-                if *from < span.min_from {
-                    span.min_from = *from;
-                    self.published = None;
+            let key = shadow.copy_key();
+            let ranged = shadow.is_ranged();
+            let only_held = shadow.is_only_held();
+            let buf_raw = shadow.buffer_raw();
+            let mut inserted_buffer = false;
+            let span = self.spans.entry(key).or_insert_with(|| {
+                if only_held {
+                    self.by_buffer.insert(buf_raw, key);
+                    inserted_buffer = true;
                 }
-                if *to > span.max_to {
-                    span.max_to = *to;
-                    self.published = None;
+                if shadow.is_uploaded_object() {
+                    self.uploaded_spans.insert(key);
                 }
-            } else {
-                let mut from_map = std::collections::BTreeMap::new();
-                from_map.insert(*from, 1);
-                let mut to_map = std::collections::BTreeMap::new();
-                to_map.insert(*to, 1);
-                self.spans.insert(
-                    key,
-                    Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
-                );
                 self.published = None;
+                Span {
+                    shadow: shadow.clone(),
+                    from: Default::default(),
+                    to: Default::default(),
+                    min_from: *from,
+                    max_to: *to,
+                    intervals: Default::default(),
+                    joined_offsets: None,
+                    joined_dirty: false,
+                }
+            });
+            *span.from.entry(*from).or_default() += 1;
+            *span.to.entry(*to).or_default() += 1;
+            if *from < span.min_from {
+                span.min_from = *from;
+                self.published = None;
+            }
+            if *to > span.max_to {
+                span.max_to = *to;
+                self.published = None;
+            }
+            if ranged {
+                Span::add_interval(&mut span.intervals, &mut span.joined_dirty, *from, *to);
+                if span.joined_dirty && only_held {
+                    self.dirty_buffers.insert(buf_raw);
+                }
+            }
+            if inserted_buffer {
+                self.dirty_buffers.insert(buf_raw);
             }
             self.views += 1;
         }
@@ -1880,44 +2118,172 @@ impl<T> Picks<T> {
         self.slots.insert(slot, picked);
     }
 
-    /// Updates `slot` to `now`, skipping all index/span mutations when nothing
-    /// changed.
-    fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
-        match (self.slots.get(&slot), now.as_ref()) {
-            (None, None) => return,
-            (Some(was), Some(next)) if was.same(next) => return,
-            _ => {}
+    fn refresh_lookup(&mut self) {
+        if self.dirty_buffers.is_empty() {
+            return;
         }
-        self.take(slot);
-        if let Some(now) = now {
-            self.put(slot, now);
+        let lookup = std::sync::Arc::make_mut(&mut self.lookup);
+        for buf_raw in self.dirty_buffers.drain() {
+            let Some(&span_key) = self.by_buffer.get(&buf_raw) else {
+                lookup.by_buffer.remove(&buf_raw);
+                continue;
+            };
+            let Some(span) = self.spans.get_mut(&span_key) else {
+                lookup.by_buffer.remove(&buf_raw);
+                continue;
+            };
+            let entry = if !span.shadow.is_ranged() {
+                None
+            } else {
+                let shadow = &span.shadow;
+                let joined = Span::ensure_joined_offsets(
+                    &span.intervals,
+                    &mut span.joined_offsets,
+                    &mut span.joined_dirty,
+                    |from, to| {
+                        let off = shadow.offset(from);
+                        (off, off.saturating_add(to.saturating_sub(from)))
+                    },
+                );
+                Some(joined.clone())
+            };
+            lookup.by_buffer.insert(buf_raw, entry);
         }
     }
 
-    /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
-    /// copy in `spans`, rebuilding only when a span was added, removed, or
-    /// changed its outer endpoints.
-    fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
-        let snapshot = self.published.get_or_insert_with(|| {
-            let built: Vec<_> =
-                self.spans.values().map(|span| (span.shadow.clone(), span.min_from, span.max_to)).collect();
-            std::sync::Arc::from(built)
-        });
-        snapshot.clone()
+    fn snapshot(&mut self) -> std::sync::Arc<HeapLookup> {
+        self.refresh_lookup();
+        self.lookup.clone()
+    }
+}
+
+impl<S: PickTarget + Clone> Picks<S> {
+    /// Queues any indexed `only_held` uploaded buffer-object spans whose CPU
+    /// write lock is open into `pending_bound` when `bufobj::opened()` advances.
+    fn collect_open_uploaded_locks(&mut self) {
+        for &key in &self.uploaded_spans {
+            let Some(span) = self.spans.get(&key) else {
+                continue;
+            };
+            if !span.shadow.is_only_held() || !span.shadow.has_open_write_lock() {
+                continue;
+            }
+            let (Some(&from), Some(&to)) = (span.from.keys().next(), span.to.keys().next_back()) else {
+                continue;
+            };
+            merge_span_bounds(&mut self.pending_bound, key, from, to, || span.shadow.clone());
+        }
     }
 
+    fn published_spans(&mut self) -> Arc<[(S, u64, u64)]> {
+        Arc::clone(self.published.get_or_insert_with(|| {
+            self.spans.values().map(|span| (span.shadow.clone(), span.min_from, span.max_to)).collect()
+        }))
+    }
+
+    /// Collects the `(shadow, from, to)` spans to refresh in this pass and updates
+    /// `pending_bound`:
+    /// - `BoundSubmit` drains `pending_bound` into the returned spans while retaining
+    ///   any `only_held` span whose buffer object still has an open CPU write lock.
+    /// - `BoundRecording` returns all applicable spans (full-frame or newly touched plus
+    ///   existing pending spans) while keeping them in `pending_bound` so an
+    ///   earlier-recorded list that submits first still picks up newly mirrored
+    ///   descriptors and open-lock uploads.
+    /// - Unbound passes (`UnboundSubmit` or no command list) defer `only_held` spans
+    ///   (and all spans when `has_list` is false) into `pending_bound`.
+    fn collect_pass_spans(
+        &mut self,
+        pass: HeapPass,
+        has_list: bool,
+        full_frame_pass: bool,
+        mut touched: crate::host::FastMap<usize, (S, u64, u64)>,
+    ) -> PassSpans<S> {
+        let bound_list = pass.is_bound() && has_list;
+        if full_frame_pass {
+            let snapshot = self.published_spans();
+            if bound_list {
+                if pass.consumes_pending() {
+                    self.pending_bound.clear();
+                    for (shadow, from, to) in snapshot.iter() {
+                        if shadow.is_only_held() && shadow.has_open_write_lock() {
+                            self.pending_bound.insert(shadow.copy_key(), (shadow.clone(), *from, *to));
+                        }
+                    }
+                } else {
+                    for (shadow, from, to) in snapshot.iter() {
+                        merge_span_bounds(&mut self.pending_bound, shadow.copy_key(), *from, *to, || shadow.clone());
+                    }
+                }
+                return PassSpans::Shared(snapshot);
+            }
+            let mut out = Vec::new();
+            for (shadow, from, to) in snapshot.iter() {
+                if !has_list || shadow.is_only_held() {
+                    merge_span_bounds(&mut self.pending_bound, shadow.copy_key(), *from, *to, || shadow.clone());
+                } else {
+                    out.push((shadow.clone(), *from, *to));
+                }
+            }
+            return PassSpans::Owned(out);
+        }
+        if bound_list {
+            if pass.consumes_pending() {
+                if touched.is_empty() {
+                    let mut out = Vec::with_capacity(self.pending_bound.len());
+                    self.pending_bound.retain(|_, (val, from, to)| {
+                        out.push((val.clone(), *from, *to));
+                        val.is_only_held() && val.has_open_write_lock()
+                    });
+                    return PassSpans::Owned(out);
+                }
+                for (key, (val, from, to)) in self.pending_bound.drain() {
+                    merge_span_bounds(&mut touched, key, from, to, || val);
+                }
+                let mut out = Vec::with_capacity(touched.len());
+                for (key, (val, from, to)) in touched {
+                    if val.is_only_held() && val.has_open_write_lock() {
+                        self.pending_bound.insert(key, (val.clone(), from, to));
+                    }
+                    out.push((val, from, to));
+                }
+                return PassSpans::Owned(out);
+            }
+            if touched.is_empty() {
+                return PassSpans::Owned(self.pending_bound.values().cloned().collect());
+            }
+            for (&key, (val, from, to)) in touched.iter() {
+                merge_span_bounds(&mut self.pending_bound, key, *from, *to, || val.clone());
+            }
+            for (&key, (val, from, to)) in self.pending_bound.iter() {
+                merge_span_bounds(&mut touched, key, *from, *to, || val.clone());
+            }
+            return PassSpans::Owned(touched.into_values().collect());
+        }
+        let mut out = Vec::new();
+        for (key, (val, from, to)) in touched {
+            if !has_list || val.is_only_held() {
+                merge_span_bounds(&mut self.pending_bound, key, from, to, || val);
+            } else {
+                out.push((val, from, to));
+            }
+        }
+        PassSpans::Owned(out)
+    }
+}
+
+impl<S: PickTarget> Picks<S> {
     /// What a look at a slot no event named found changed, as an index of
     /// [`HEAP_SWEEP_FOUND`]: `before` and `now` what was kept of the slot
     /// and what is, `alive` whether its record names a view now.
     #[cfg(feature = "diagnostics")]
-    fn unheard(before: Option<&Picked<T>>, alive: bool, now: Option<&Picked<T>>) -> Option<usize> {
+    fn unheard(before: Option<&Picked<S>>, alive: bool, now: Option<&Picked<S>>) -> Option<usize> {
         let had = before.and_then(|p| p.copy.as_ref());
         let has = now.and_then(|p| p.copy.as_ref());
         match (had, has) {
             (_, None) if before.is_some() && !alive => Some(0),
             (Some(_), None) => Some(1),
             (None, Some(_)) => Some(2),
-            (Some(a), Some(b)) if !std::sync::Arc::ptr_eq(&a.0, &b.0) => Some(3),
+            (Some(a), Some(b)) if a.0.copy_key() != b.0.copy_key() => Some(3),
             (Some(a), Some(b)) if (a.1, a.2) != (b.1, b.2) => Some(4),
             _ => None,
         }
@@ -1970,6 +2336,742 @@ mod joined_in_place_tests {
         let joined = joined(ranges);
         assert!(joined.is_empty());
     }
+
+    #[test]
+    fn span_intervals_track_refcounts_coalesce_and_remove() {
+        let mut intervals = std::collections::BTreeMap::new();
+        let mut joined_offsets: Option<std::sync::Arc<[(u64, u64)]>> = None;
+        let mut dirty = false;
+        let base = 0x1000_0000u64;
+        let map = |a: u64, b: u64| (a - base, b - base);
+
+        super::Span::add_interval(&mut intervals, &mut dirty, base + 0, base + 64);
+        assert!(dirty);
+        super::Span::add_interval(&mut intervals, &mut dirty, base + 64, base + 128);
+        super::Span::add_interval(&mut intervals, &mut dirty, base + 256, base + 320);
+
+        assert!(super::Span::meets_offsets_with(&intervals, &mut joined_offsets, &mut dirty, 60, 70, map));
+        assert!(!dirty);
+        let initial_arc = joined_offsets.as_ref().expect("populated on first query").clone();
+        // Adding another reference to an existing interval must not dirty or reallocate the cache.
+        super::Span::add_interval(&mut intervals, &mut dirty, base + 0, base + 64);
+        assert!(!dirty);
+        assert_eq!(&*initial_arc, &[(0, 128), (256, 320)]);
+        assert!(!super::Span::meets_offsets_with(&intervals, &mut joined_offsets, &mut dirty, 128, 256, map));
+        assert!(std::sync::Arc::ptr_eq(
+            joined_offsets.as_ref().unwrap(),
+            &initial_arc
+        ));
+
+        // Removing one refcount of [0, 64) keeps it live without dirtying or reallocating the cache.
+        super::Span::remove_interval(&mut intervals, &mut dirty, base + 0, base + 64);
+        assert!(!dirty);
+        assert!(super::Span::meets_offsets_with(&intervals, &mut joined_offsets, &mut dirty, 0, 16, map));
+        assert!(std::sync::Arc::ptr_eq(
+            joined_offsets.as_ref().unwrap(),
+            &initial_arc
+        ));
+
+        // Removing the second refcount drops [0, 64) while keeping [64, 128).
+        super::Span::remove_interval(&mut intervals, &mut dirty, base + 0, base + 64);
+        assert!(dirty);
+        assert!(!super::Span::meets_offsets_with(&intervals, &mut joined_offsets, &mut dirty, 0, 64, map));
+        assert!(super::Span::meets_offsets_with(&intervals, &mut joined_offsets, &mut dirty, 64, 80, map));
+        assert_eq!(&**joined_offsets.as_ref().unwrap(), &[(64, 128), (256, 320)]);
+        assert!(!std::sync::Arc::ptr_eq(
+            joined_offsets.as_ref().unwrap(),
+            &initial_arc
+        ));
+    }
+
+    #[test]
+    fn with_heap_picks_treats_unindexed_heap_as_conservative_match() {
+        let local: std::sync::Mutex<Option<std::collections::HashMap<u64, super::Picks>>> =
+            std::sync::Mutex::new(None);
+        let mut unindexed_none = false;
+        let mut empty_none = true;
+        super::with_heap_picks_lock(&local, &[0x1234], |meets| {
+            unindexed_none = meets(0xbeef, 0, 64);
+            empty_none = meets(0xbeef, 64, 64);
+        });
+        assert!(unindexed_none);
+        assert!(!empty_none);
+
+        let present = 1u64;
+        let missing = 2u64;
+        {
+            let mut guard = local.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = guard.get_or_insert_with(Default::default);
+            kept.insert(present, super::Picks::default());
+        }
+
+        super::with_heap_picks_lock(&local, &[], |meets| {
+            assert!(!meets(0xbeef, 0, 64));
+        });
+        super::with_heap_picks_lock(&local, &[present], |meets| {
+            assert!(local.try_lock().is_ok());
+            assert!(!meets(0xbeef, 0, 64));
+        });
+        super::with_heap_picks_lock(&local, &[present, missing], |meets| {
+            assert!(meets(0xbeef, 0, 64));
+            assert!(!meets(0xbeef, 64, 64));
+        });
+    }
+
+    #[test]
+    fn only_unwatched_mirrored_shadows_check_the_refresh_stamp() {
+        use super::should_refresh_heap_span;
+        let unused = || panic!("only-held and watched shadows bypass the refresh stamp");
+
+        assert!(!should_refresh_heap_span(true, true, false, unused));
+        assert!(should_refresh_heap_span(true, true, true, unused));
+        assert!(should_refresh_heap_span(false, false, false, unused));
+        assert!(should_refresh_heap_span(false, true, true, || true));
+        assert!(!should_refresh_heap_span(false, true, true, || false));
+    }
+
+    #[test]
+    fn unbound_only_held_span_stays_pending_until_bound_pass() {
+        // An unbound pass never skips just because pending_bound is set,
+        // and must stay awake on a subsequent bound pass even if marks match.
+        assert!(super::should_skip_heap_pass(false, false, true, false, false, true));
+        assert!(!super::should_skip_heap_pass(false, true, true, false, false, true));
+        // Once the bound pass drains pending_bound, matching marks skip again.
+        assert!(super::should_skip_heap_pass(false, true, false, false, false, true));
+        // A full frame pass or any new change never skips.
+        assert!(!super::should_skip_heap_pass(true, true, false, false, false, true));
+        assert!(!super::should_skip_heap_pass(false, false, false, false, true, true));
+
+        let mut pending = crate::host::FastMap::default();
+        super::merge_span_bounds(&mut pending, 11, 64, 128, || "obj");
+        super::merge_span_bounds(&mut pending, 11, 32, 96, || "obj");
+        super::merge_span_bounds(&mut pending, 11, 96, 256, || "obj");
+        assert_eq!(pending.get(&11), Some(&("obj", 32, 256)));
+    }
+
+    #[test]
+    fn recording_pass_preserves_pending_bound_for_earlier_submission() {
+        let shadow = TestShadow::new(7, 0xAAA7, 0x1000_0000, true, false);
+        let mut picks = super::Picks::<TestShadow>::default();
+        super::merge_span_bounds(&mut picks.pending_bound, 7, 64, 128, || shadow.clone());
+
+        // Recording list A sweeps while heap already has pending_bound: A receives
+        // the span, while `pending_bound` stays populated so an earlier-recorded list B
+        // still picks it up if B submits before A.
+        let spans_a = picks.collect_pass_spans(super::HeapPass::BoundRecording, true, false, Default::default());
+        assert_eq!(spans_a.len(), 1);
+        assert_eq!((spans_a[0].1, spans_a[0].2), (64, 128));
+        assert!(picks.pending_bound.contains_key(&7));
+
+        // Submitted list B (with matching marks) must still observe pending work and drain it.
+        assert!(!super::should_skip_heap_pass(
+            false,
+            true,
+            !picks.pending_bound.is_empty(),
+            false,
+            false,
+            true
+        ));
+        let spans_b = picks.collect_pass_spans(super::HeapPass::BoundSubmit, true, false, Default::default());
+        assert_eq!(spans_b.len(), 1);
+        assert_eq!((spans_b[0].1, spans_b[0].2), (64, 128));
+        assert!(picks.pending_bound.is_empty());
+
+        // Subsequent submission with no new changes skips cleanly.
+        assert!(super::should_skip_heap_pass(
+            false,
+            true,
+            !picks.pending_bound.is_empty(),
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn bound_recording_populates_empty_pending_for_earlier_b_submit() {
+        let owned = TestShadow::new(10, 0xAAA1, 0x1000_0000, true, false);
+        let mirrored = TestShadow::new(20, 0xAAA2, 0x2000_0000, false, false);
+
+        // Start with an empty pending map, resolve an incremental BoundRecording pass
+        // on list A that newly touches an owned span (`only_held = true`) and a normal
+        // mirrored shadow (`only_held = false`), then submit an earlier-recorded list B first.
+        let mut picks = super::Picks::<TestShadow>::default();
+        let mut touched_a: crate::host::FastMap<usize, (TestShadow, u64, u64)> = Default::default();
+        super::merge_span_bounds(&mut touched_a, 10, 64, 128, || owned.clone());
+        super::merge_span_bounds(&mut touched_a, 20, 0, 256, || mirrored.clone());
+
+        let spans_a = picks.collect_pass_spans(super::HeapPass::BoundRecording, true, false, touched_a);
+        assert_eq!(spans_a.len(), 2);
+        assert_eq!(picks.pending_bound.get(&10).map(|&(_, s, e)| (s, e)), Some((64, 128)));
+        assert_eq!(picks.pending_bound.get(&20).map(|&(_, s, e)| (s, e)), Some((0, 256)));
+
+        // B submits before A with matching marks: pending keeps it awake and delivers both spans.
+        assert!(!super::should_skip_heap_pass(
+            false,
+            true,
+            !picks.pending_bound.is_empty(),
+            false,
+            false,
+            true
+        ));
+        let spans_b = picks.collect_pass_spans(super::HeapPass::BoundSubmit, true, false, Default::default());
+        assert_eq!(spans_b.len(), 2);
+        assert!(picks.pending_bound.is_empty());
+    }
+
+    #[test]
+    fn full_bound_recording_with_no_changed_slots_keeps_spans_pending_for_earlier_b_submit() {
+        let owned = TestShadow::new(11, 0xAAA3, 0x3000_0000, true, false);
+        let mirrored = TestShadow::new(21, 0xAAA4, 0x4000_0000, false, false);
+        let mut picks = super::Picks::<TestShadow>::default();
+        picks.replace(
+            0,
+            Some(super::Picked {
+                copy: Some((owned, 0x3000_0080, 0x3000_0100)),
+                watch: (0, 128),
+                entry: Some(1),
+            }),
+        );
+        picks.replace(
+            1,
+            Some(super::Picked {
+                copy: Some((mirrored, 0x4000_0000, 0x4000_0200)),
+                watch: (0, 512),
+                entry: Some(2),
+            }),
+        );
+        assert!(picks.pending_bound.is_empty());
+
+        // Simulate list A running a full-frame BoundRecording pass with zero changed slots:
+        // list A receives both existing spans, while `pending_bound` keeps them pending so an
+        // earlier-recorded list B submitting before A still refreshes both before running.
+        let spans_a = picks.collect_pass_spans(super::HeapPass::BoundRecording, true, true, Default::default());
+        assert_eq!(spans_a.len(), 2);
+        assert_eq!(
+            picks.pending_bound.get(&11).map(|&(_, s, e)| (s, e)),
+            Some((0x3000_0080, 0x3000_0100))
+        );
+        assert_eq!(
+            picks.pending_bound.get(&21).map(|&(_, s, e)| (s, e)),
+            Some((0x4000_0000, 0x4000_0200))
+        );
+
+        assert!(!super::should_skip_heap_pass(
+            false,
+            true,
+            !picks.pending_bound.is_empty(),
+            false,
+            false,
+            true
+        ));
+        let spans_b = picks.collect_pass_spans(super::HeapPass::BoundSubmit, true, false, Default::default());
+        assert_eq!(spans_b.len(), 2);
+        assert!(picks.pending_bound.is_empty());
+    }
+
+    #[test]
+    fn open_write_lock_span_survives_first_bound_submit_until_lock_closes() {
+        let open_lock = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let owned = TestShadow::new(12, 0xAAA5, 0x5000_0000, true, false).with_open_lock(open_lock.clone());
+        let mut picks = super::Picks::<TestShadow>::default();
+        let mut touched_unbound: crate::host::FastMap<usize, (TestShadow, u64, u64)> = Default::default();
+        super::merge_span_bounds(&mut touched_unbound, 12, 0x5000_0000, 0x5000_0100, || owned.clone());
+
+        let unbound_spans =
+            picks.collect_pass_spans(super::HeapPass::UnboundSubmit, true, false, touched_unbound);
+        assert!(unbound_spans.is_empty());
+        assert!(picks.pending_bound.contains_key(&12));
+
+        // First bound submission B (with matching marks) notes the open use and retains the span
+        // while the write lock remains open.
+        assert!(!super::should_skip_heap_pass(
+            false,
+            true,
+            !picks.pending_bound.is_empty(),
+            false,
+            false,
+            true
+        ));
+        let spans_b = picks.collect_pass_spans(super::HeapPass::BoundSubmit, true, false, Default::default());
+        assert_eq!(spans_b.len(), 1);
+        assert_eq!((spans_b[0].0.key, spans_b[0].1, spans_b[0].2), (12, 0x5000_0000, 0x5000_0100));
+        assert!(picks.pending_bound.contains_key(&12));
+
+        // Second bound submission C after additional writes under the same open lock still runs.
+        assert!(!super::should_skip_heap_pass(
+            false,
+            true,
+            !picks.pending_bound.is_empty(),
+            false,
+            false,
+            true
+        ));
+        let spans_c = picks.collect_pass_spans(super::HeapPass::BoundSubmit, true, false, Default::default());
+        assert_eq!(spans_c.len(), 1);
+        assert_eq!((spans_c[0].0.key, spans_c[0].1, spans_c[0].2), (12, 0x5000_0000, 0x5000_0100));
+        assert!(picks.pending_bound.contains_key(&12));
+
+        // Once the write lock closes, the next bound submission drains `pending_bound`.
+        open_lock.store(false, std::sync::atomic::Ordering::Release);
+        let spans_d = picks.collect_pass_spans(super::HeapPass::BoundSubmit, true, false, Default::default());
+        assert_eq!(spans_d.len(), 1);
+        assert!(picks.pending_bound.is_empty());
+        assert!(super::should_skip_heap_pass(
+            false,
+            true,
+            !picks.pending_bound.is_empty(),
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn newly_opened_write_lock_revisits_drained_span_without_slot_changes() {
+        let open_lock = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owned = TestShadow::new(13, 0xAAA6, 0x6000_0000, true, false).with_open_lock(open_lock.clone());
+        let mut picks = super::Picks::<TestShadow>::default();
+        picks.replace(
+            0,
+            Some(super::Picked {
+                copy: Some((owned.clone(), 0x6000_0040, 0x6000_00c0)),
+                watch: (0, 256),
+                entry: Some(3),
+            }),
+        );
+        assert!(picks.uploaded_spans.contains(&13));
+
+        // Drain the closed span cleanly on the first bound submit.
+        let mut touched_first: crate::host::FastMap<usize, (TestShadow, u64, u64)> = Default::default();
+        super::merge_span_bounds(&mut touched_first, 13, 0x6000_0040, 0x6000_00c0, || owned.clone());
+        let spans_first = picks.collect_pass_spans(super::HeapPass::BoundSubmit, true, false, touched_first);
+        assert_eq!(spans_first.len(), 1);
+        assert!(picks.pending_bound.is_empty());
+        assert!(picks.uploaded_spans.contains(&13));
+        assert!(super::should_skip_heap_pass(false, true, false, false, false, true));
+
+        // A bindless write lock opens later with zero descriptor/stage/ended changes.
+        open_lock.store(true, std::sync::atomic::Ordering::Release);
+        assert!(super::should_skip_heap_pass(false, false, false, true, false, true));
+        assert!(!super::should_skip_heap_pass(false, true, false, true, false, true));
+
+        // Scanning uploaded_spans without changed slots queues and submits the open-lock span.
+        picks.collect_open_uploaded_locks();
+        assert_eq!(
+            picks.pending_bound.get(&13).map(|&(_, s, e)| (s, e)),
+            Some((0x6000_0040, 0x6000_00c0))
+        );
+        let spans_open = picks.collect_pass_spans(super::HeapPass::BoundSubmit, true, false, Default::default());
+        assert_eq!(spans_open.len(), 1);
+        assert_eq!((spans_open[0].0.key, spans_open[0].1, spans_open[0].2), (13, 0x6000_0040, 0x6000_00c0));
+        assert!(picks.pending_bound.contains_key(&13));
+
+        // Closing the lock drains it again on the following bound submit.
+        open_lock.store(false, std::sync::atomic::Ordering::Release);
+        let spans_closed = picks.collect_pass_spans(super::HeapPass::BoundSubmit, true, false, Default::default());
+        assert_eq!(spans_closed.len(), 1);
+        assert!(picks.pending_bound.is_empty());
+
+        // Dropping the slot removes the span from `uploaded_spans`.
+        picks.replace(0, None);
+        assert!(!picks.uploaded_spans.contains(&13));
+        open_lock.store(true, std::sync::atomic::Ordering::Release);
+        picks.collect_open_uploaded_locks();
+        assert!(picks.pending_bound.is_empty());
+    }
+
+    #[test]
+    fn held_freed_slot_keeps_dependency_until_slot_returns() {
+        let base = 0x7000_0000u64;
+        let fed = TestShadow::new(14, 0xAAA7, base, true, true);
+        let mut picks = super::Picks::<TestShadow>::default();
+        picks.replace(
+            0,
+            Some(super::Picked {
+                copy: Some((fed.clone(), base + 64, base + 192)),
+                watch: (64, 192),
+                entry: Some(4),
+            }),
+        );
+        let before = picks.snapshot();
+        assert!(before.meets(0xAAA7, 64, 192));
+
+        // While the freed slot is held back by `slotfree::is_held`, `mirror_with_dep` returns None
+        // view alongside the still-resident `made_dep`; `picked_from_slot` keeps it live.
+        let held_pick = super::picked_from_slot(Some((fed, base + 64, base + 192)), None, None);
+        picks.replace(0, held_pick);
+        let during_hold = picks.snapshot();
+        assert!(during_hold.meets(0xAAA7, 128, 256));
+        assert!(!during_hold.meets(0xAAA7, 0, 64));
+
+        // Once `view_slot_returning` clears the slot and the hold ends, the dependency drops.
+        let cleared_pick = super::picked_from_slot::<TestShadow>(None, None, None);
+        picks.replace(0, cleared_pick);
+        let after_return = picks.snapshot();
+        assert!(!after_return.meets(0xAAA7, 128, 256));
+    }
+
+    #[test]
+    fn held_slot_replaced_outside_sweep_tracks_replacement_until_return() {
+        let base_a = 0x7100_0000u64;
+        let base_b = 0x7200_0000u64;
+        let fed_a = TestShadow::new(20, 0xAAA1, base_a, true, true);
+        let fed_b = TestShadow::new(21, 0xBBB2, base_b, true, true);
+        let mut picks = super::Picks::<TestShadow>::default();
+
+        // (a) Slot 0 was previously indexed for A, then replaced outside the sweep with B before
+        // being freed while held (`mirror_with_dep` returns `(None, Some(B))`).
+        picks.replace(
+            0,
+            super::picked_from_slot(Some((fed_a, base_a, base_a + 128)), Some((base_a, base_a + 128)), Some(1)),
+        );
+        picks.replace(
+            0,
+            super::picked_from_slot(Some((fed_b.clone(), base_b + 64, base_b + 192)), None, None),
+        );
+        let snap = picks.snapshot();
+        assert!(!snap.meets(0xAAA1, 0, 128));
+        assert!(snap.meets(0xBBB2, 64, 192));
+        assert!(!snap.meets(0xBBB2, 0, 64));
+
+        // (b) Slot 1 was never indexed by a sweep, mirrored with B outside the sweep, then freed
+        // while held (`mirror_with_dep` returns `(None, Some(B))`).
+        picks.replace(
+            1,
+            super::picked_from_slot(Some((fed_b, base_b + 256, base_b + 512)), None, None),
+        );
+        let snap = picks.snapshot();
+        assert!(snap.meets(0xBBB2, 256, 512));
+
+        // Returning both slots removes their dependencies.
+        picks.replace(0, super::picked_from_slot::<TestShadow>(None, None, None));
+        picks.replace(1, super::picked_from_slot::<TestShadow>(None, None, None));
+        let cleared = picks.snapshot();
+        assert!(!cleared.meets(0xBBB2, 0, 1024));
+    }
+
+    #[test]
+    fn live_slot_backing_change_keeps_made_descriptor_dependency() {
+        let base_a = 0x7300_0000u64;
+        let fed_a = TestShadow::new(22, 0xCCC3, base_a, true, true);
+        let mut picks = super::Picks::<TestShadow>::default();
+
+        picks.replace(
+            0,
+            super::picked_from_slot(
+                Some((fed_a.clone(), base_a + 64, base_a + 192)),
+                Some((base_a + 64, base_a + 192)),
+                Some(2),
+            ),
+        );
+
+        // Even if the backing lookup changes without rebuilding the slot (so `watched` updates but
+        // `made_dep` still reports descriptor A), `Picks` and `HeapLookup` preserve A.
+        let pick = super::picked_from_slot(
+            Some((fed_a, base_a + 64, base_a + 192)),
+            Some((base_a, base_a + 256)),
+            Some(2),
+        );
+        picks.replace(0, pick);
+        let snap = picks.snapshot();
+        assert!(snap.meets(0xCCC3, 64, 192));
+        assert_eq!(picks.slots.get(&0).map(|p| p.watch), Some((base_a, base_a + 256)));
+    }
+
+    #[test]
+    fn bindless_cbv_slot_overlap_marks_upload_urgent() {
+        let base = 0x8000_0000u64;
+        let fed = TestShadow::new(15, 0xAAA8, base, true, true);
+        let mut picks = super::Picks::<TestShadow>::default();
+        picks.replace(
+            0,
+            Some(super::Picked {
+                copy: Some((fed, base + 256, base + 512)),
+                watch: (base + 256, base + 512),
+                entry: None,
+            }),
+        );
+        let snap = picks.snapshot();
+        let mut matches = false;
+        super::with_heap_picks_snapshots(Some(std::slice::from_ref(&snap)), |heap_meets| {
+            assert!(!heap_meets(0xAAA8, 0, 256));
+            matches = heap_meets(0xAAA8, 320, 384);
+        });
+        assert!(matches);
+    }
+
+    #[derive(Clone)]
+    struct TestShadow {
+        key: usize,
+        buf_raw: usize,
+        base: u64,
+        only_held: bool,
+        ranged: bool,
+        open_write_lock: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    impl TestShadow {
+        fn new(key: usize, buf_raw: usize, base: u64, only_held: bool, ranged: bool) -> Self {
+            Self {
+                key,
+                buf_raw,
+                base,
+                only_held,
+                ranged,
+                open_write_lock: None,
+            }
+        }
+
+        fn with_open_lock(mut self, lock: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+            self.open_write_lock = Some(lock);
+            self
+        }
+    }
+
+    impl super::PickTarget for TestShadow {
+        fn copy_key(&self) -> usize {
+            self.key
+        }
+
+        fn is_ranged(&self) -> bool {
+            self.ranged
+        }
+
+        fn is_only_held(&self) -> bool {
+            self.only_held
+        }
+
+        fn is_uploaded_object(&self) -> bool {
+            self.open_write_lock.is_some()
+        }
+
+        fn has_open_write_lock(&self) -> bool {
+            self.open_write_lock
+                .as_ref()
+                .is_some_and(|lock| lock.load(std::sync::atomic::Ordering::Acquire))
+        }
+
+        fn buffer_raw(&self) -> usize {
+            self.buf_raw
+        }
+
+        fn offset(&self, address: u64) -> u64 {
+            address - self.base
+        }
+    }
+
+    #[test]
+    fn revalidating_unchanged_slot_preserves_span_and_slice_cache() {
+        let base = 0x2000_0000u64;
+        let ranged = TestShadow::new(1, 0xAAAA, base, true, true);
+        let whole = TestShadow::new(2, 0xBBBB, 0x3000_0000, true, false);
+        let mut picks = super::Picks::<TestShadow>::default();
+        picks.replace(
+            0,
+            Some(super::Picked {
+                copy: Some((ranged.clone(), base, base + 64)),
+                watch: (0, 64),
+                entry: Some(10),
+            }),
+        );
+        picks.replace(
+            1,
+            Some(super::Picked {
+                copy: Some((whole.clone(), whole.base, whole.base + 32)),
+                watch: (100, 132),
+                entry: Some(11),
+            }),
+        );
+
+        let snap0 = picks.snapshot();
+        assert!(picks.spans.get(&2).is_some_and(|s| s.joined_offsets.is_none()));
+        assert!(snap0.meets(0xAAAA, 0, 64));
+        assert!(!snap0.meets(0xAAAA, 64, 128));
+        assert!(snap0.meets(0xBBBB, 500, 504));
+        let slice0 = snap0
+            .by_buffer
+            .get(&0xAAAA)
+            .and_then(|o| o.as_ref())
+            .expect("ranged buffer present")
+            .clone();
+
+        // Revalidating slot 0 with identical copy and range preserves Lookup & slice Arcs.
+        picks.replace(
+            0,
+            Some(super::Picked {
+                copy: Some((ranged.clone(), base, base + 64)),
+                watch: (0, 64),
+                entry: Some(10),
+            }),
+        );
+        assert!(picks.dirty_buffers.is_empty());
+        let snap1 = picks.snapshot();
+        assert!(std::sync::Arc::ptr_eq(&snap0, &snap1));
+
+        // Changing only watch and entry updates metadata without dirtying lookup/slice caches.
+        picks.replace(
+            0,
+            Some(super::Picked {
+                copy: Some((ranged.clone(), base, base + 64)),
+                watch: (64, 128),
+                entry: Some(12),
+            }),
+        );
+        assert!(picks.dirty_buffers.is_empty());
+        assert!(picks.by_entry.contains(&(12, 0)));
+        assert!(!picks.by_entry.contains(&(10, 0)));
+        assert!(picks.by_watch.contains_key(&(64, 128)));
+        assert!(!picks.by_watch.contains_key(&(0, 64)));
+        let snap2 = picks.snapshot();
+        assert!(std::sync::Arc::ptr_eq(&snap0, &snap2));
+        let slice2 = snap2.by_buffer.get(&0xAAAA).and_then(|o| o.as_ref()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&slice0, slice2));
+
+        // When no external snapshot holds `picks.lookup`, patching a changed ranged slot
+        // updates the cached `HeapLookup` in place without allocating a new `HeapLookup`.
+        let lookup_ptr_before = std::sync::Arc::as_ptr(&picks.lookup);
+        drop((snap0, snap1, snap2, slice0));
+        picks.replace(
+            0,
+            Some(super::Picked {
+                copy: Some((ranged.clone(), base + 64, base + 128)),
+                watch: (64, 128),
+                entry: Some(12),
+            }),
+        );
+        picks.refresh_lookup();
+        assert_eq!(std::sync::Arc::as_ptr(&picks.lookup), lookup_ptr_before);
+
+        // When a caller retains an older snapshot, updating a slot copies on write while
+        // leaving the held snapshot immutable and preserving untouched buffers.
+        let held = picks.snapshot();
+        picks.replace(
+            0,
+            Some(super::Picked {
+                copy: Some((ranged, base + 128, base + 192)),
+                watch: (64, 128),
+                entry: Some(12),
+            }),
+        );
+        let next = picks.snapshot();
+        assert!(!std::sync::Arc::ptr_eq(&held, &next));
+        assert!(held.meets(0xAAAA, 64, 128));
+        assert!(!held.meets(0xAAAA, 128, 192));
+        assert!(!next.meets(0xAAAA, 64, 128));
+        assert!(next.meets(0xAAAA, 128, 192));
+        assert!(next.meets(0xBBBB, 500, 504));
+
+        // Clearing the slot evicts the buffer from `HeapLookup` and `pending_bound`.
+        picks.pending_bound.insert(1, (whole, base, base + 64));
+        picks.replace(0, None);
+        let after_clear = picks.snapshot();
+        assert!(!after_clear.meets(0xAAAA, 0, 512));
+        assert!(!picks.pending_bound.contains_key(&1));
+        assert!(after_clear.meets(0xBBBB, 500, 504));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_span_heap_predicate(
+    target_buf: usize,
+    base: u64,
+    ranges: &[(u64, u64)],
+) -> impl FnMut(usize, u64, u64) -> bool {
+    let mut intervals = std::collections::BTreeMap::new();
+    let mut dirty = false;
+    for &(from, to) in ranges {
+        Span::add_interval(&mut intervals, &mut dirty, base + from, base + to);
+    }
+    let mut joined_offsets: Option<std::sync::Arc<[(u64, u64)]>> = None;
+    move |buf, start, end| {
+        if buf != target_buf {
+            return false;
+        }
+        Span::meets_offsets_with(
+            &intervals,
+            &mut joined_offsets,
+            &mut dirty,
+            start,
+            end,
+            |a, b| (a - base, b - base),
+        )
+    }
+}
+
+enum HeapSnapshots {
+    One(std::sync::Arc<HeapLookup>),
+    Many(Vec<std::sync::Arc<HeapLookup>>),
+}
+
+impl HeapSnapshots {
+    fn as_slice(&self) -> &[std::sync::Arc<HeapLookup>] {
+        match self {
+            Self::One(one) => std::slice::from_ref(one),
+            Self::Many(many) => many.as_slice(),
+        }
+    }
+}
+
+fn snapshot_heap_picks_in(
+    kept: Option<&mut std::collections::HashMap<u64, Picks>>,
+    heaps: &[u64],
+) -> Option<HeapSnapshots> {
+    let kept = kept?;
+    if let [heap_id] = heaps {
+        return Some(HeapSnapshots::One(kept.get_mut(heap_id)?.snapshot()));
+    }
+    let mut snapshots = Vec::with_capacity(heaps.len());
+    for &heap_id in heaps {
+        let picks = kept.get_mut(&heap_id)?;
+        snapshots.push(picks.snapshot());
+    }
+    Some(HeapSnapshots::Many(snapshots))
+}
+
+fn with_heap_picks_snapshots<R>(
+    snapshots: Option<&[std::sync::Arc<HeapLookup>]>,
+    f: impl FnOnce(&mut dyn FnMut(usize, u64, u64) -> bool) -> R,
+) -> R {
+    let Some(snapshots) = snapshots else {
+        return f(&mut |_, start, end| end > start);
+    };
+    let mut query = |buf_raw: usize, start: u64, end: u64| -> bool {
+        if end <= start {
+            return false;
+        }
+        snapshots.iter().any(|s| s.meets(buf_raw, start, end))
+    };
+    f(&mut query)
+}
+
+/// Evaluates `f` with a predicate testing whether `[start, end)` on host
+/// buffer `buf_raw` is covered by any dynamic-resource view in `heaps` inside
+/// `lock`. If any bound heap has no initialized `Picks` entry yet, returns `true`
+/// conservatively for non-empty ranges so uploads are never skipped for an
+/// unindexed heap.
+fn with_heap_picks_lock<R>(
+    lock: &std::sync::Mutex<Option<std::collections::HashMap<u64, Picks>>>,
+    heaps: &[u64],
+    f: impl FnOnce(&mut dyn FnMut(usize, u64, u64) -> bool) -> R,
+) -> R {
+    if heaps.is_empty() {
+        return f(&mut |_, _, _| false);
+    }
+    let snapshots = {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        snapshot_heap_picks_in(guard.as_mut(), heaps)
+    };
+    with_heap_picks_snapshots(snapshots.as_ref().map(HeapSnapshots::as_slice), f)
+}
+
+/// Evaluates `f` with a predicate testing whether `[start, end)` on host
+/// buffer `buf_raw` is covered by any dynamic-resource view in `heaps`.
+pub(crate) fn with_heap_picks<R>(
+    heaps: &[u64],
+    f: impl FnOnce(&mut dyn FnMut(usize, u64, u64) -> bool) -> R,
+) -> R {
+    with_heap_picks_lock(&HEAP_PICKS, heaps, f)
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -1980,17 +3082,138 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     joined.get(k).is_some_and(|r| r.0 < end)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeapPass {
+    /// Flushing an unbound heap at submission time.
+    UnboundSubmit,
+    /// Sweeping a bound heap while recording a command list.
+    BoundRecording,
+    /// Flushing a bound heap on a submitted command list.
+    BoundSubmit,
+}
+
+impl HeapPass {
+    fn is_bound(self) -> bool {
+        matches!(self, Self::BoundRecording | Self::BoundSubmit)
+    }
+
+    fn consumes_pending(self) -> bool {
+        matches!(self, Self::BoundSubmit)
+    }
+
+    fn is_submit(self) -> bool {
+        !matches!(self, Self::BoundRecording)
+    }
+}
+
+/// Whether `update_heap_buffers` can skip scanning `host` when marks match.
+///
+/// A bound pass must still run if an earlier pass deferred spans whose
+/// refreshes or open-lock uploads were not yet applied to the submitting list.
+fn should_skip_heap_pass(
+    full_frame_pass: bool,
+    bound: bool,
+    has_pending_bound: bool,
+    needs_open_lock_scan: bool,
+    has_buffer_changes: bool,
+    picks_matches: bool,
+) -> bool {
+    !full_frame_pass
+        && !(bound && (has_pending_bound || needs_open_lock_scan))
+        && !has_buffer_changes
+        && picks_matches
+}
+
+/// Publishes the updated heap-buffer pass flags on `host` in release order so
+/// concurrent fast-path readers observe pending work before matching marks.
+fn publish_heap_picks_state(
+    host: &crate::descriptor::host::HostHeap,
+    picks: &Picks,
+    seq: u64,
+    ended: u64,
+    opened: u64,
+) {
+    host.set_pending_bound(!picks.pending_bound.is_empty());
+    host.set_has_uploaded_spans(!picks.uploaded_spans.is_empty());
+    host.set_picks_marks(seq, ended);
+    host.set_picks_opened(opened);
+    host.mark_has_picks();
+}
+
+/// Inserts or widens the `[from, to)` byte span stored at `key`.
+fn merge_span_bounds<T>(
+    map: &mut crate::host::FastMap<usize, (T, u64, u64)>,
+    key: usize,
+    from: u64,
+    to: u64,
+    make: impl FnOnce() -> T,
+) {
+    map.entry(key)
+        .and_modify(|e| {
+            e.1 = e.1.min(from);
+            e.2 = e.2.max(to);
+        })
+        .or_insert_with(|| (make(), from, to));
+}
+
+/// Only bound lists use an only-held copy. An unwatched mirrored copy
+/// needs the once-per-frame check before its whole refresh.
+fn should_refresh_heap_span(
+    only_held: bool,
+    unwatched: bool,
+    bound: bool,
+    whole_due: impl FnOnce() -> bool,
+) -> bool {
+    if only_held { bound } else { !unwatched || whole_due() }
+}
+
+/// Builds a [`Picked`] entry from the dependency actually resident in the host
+/// slot (`made_dep`) together with the view's diagnostic watch range.
+fn picked_from_slot<S>(
+    made_dep: Option<(S, u64, u64)>,
+    watched: Option<(u64, u64)>,
+    entry: Option<u32>,
+) -> Option<Picked<S>> {
+    match (made_dep, watched) {
+        (Some((shadow, from, to)), watch) => Some(Picked {
+            copy: Some((shadow, from, to)),
+            watch: watch.unwrap_or((from, to)),
+            entry,
+        }),
+        (None, Some(watch)) => Some(Picked { copy: None, watch, entry }),
+        (None, None) => None,
+    }
+}
+
 /// Mirrors changed buffer-view slots for `heap`/`host` and refreshes touched host copies on `list`.
 fn update_heap_buffers(
     heap: &crate::descriptor::Heap,
     host: &crate::descriptor::host::HostHeap,
     list: Option<&HostList>,
+    pass: HeapPass,
     full_frame_pass: bool,
 ) {
+    let bound = pass.is_bound();
     if !full_frame_pass {
         let seq = crate::descriptor::stage::seq();
         let ended = crate::descriptor::ended_count();
-        if !host.has_buffer_changes() && host.picks_matches(seq, ended) {
+        let opened = crate::bufobj::opened();
+        let has_changes = host.has_buffer_changes();
+        let marks_match = host.picks_matches(seq, ended);
+        let opened_match = host.picks_opened_matches(opened);
+        // Read pending_bound and uploaded-span lock flags AFTER observing cleared
+        // changes and matching marks so an earlier pass's optimistic
+        // set_pending_bound(true) or a new bufobj::lock_opened cannot be missed.
+        let needs_open_lock_scan = bound && host.has_uploaded_spans() && !opened_match;
+        let has_pending = bound && host.has_pending_bound();
+        if should_skip_heap_pass(
+            false,
+            bound,
+            has_pending,
+            needs_open_lock_scan,
+            has_changes,
+            marks_match,
+        ) {
             return;
         }
     }
@@ -2009,13 +3232,21 @@ fn update_heap_buffers(
     let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
     let picks = kept
         .get_or_insert_with(Default::default)
-        .entry(std::ptr::from_ref(host) as usize)
+        .entry(host.id())
         .or_default();
+    if !pass.consumes_pending() {
+        // Publish optimistically before draining `buffer_changes` so a concurrent
+        // bound submission cannot skip before `pending_bound` is updated.
+        host.set_pending_bound(true);
+    }
     // The counts before anything is resolved: what this pass finds
     // shows every change and release up to them, and a later one names
     // its slots at the next pass.
     let seq = crate::descriptor::stage::seq();
     let ended = crate::descriptor::ended_count();
+    let opened = crate::bufobj::opened();
+    let opened_changed = picks.opened != opened;
+    picks.opened = opened;
     let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
     let entries = crate::descriptor::ended_in(picks.ended, ended);
     let mut slots = host.buffer_changes();
@@ -2054,10 +3285,15 @@ fn update_heap_buffers(
     picks.seq = seq;
     picks.ended = ended;
     picks.passes += 1;
-    host.set_picks_marks(seq, ended);
-    host.mark_has_picks();
     if !full_frame_pass && slots.is_empty() {
-        return;
+        if opened_changed && !picks.uploaded_spans.is_empty() {
+            picks.collect_open_uploaded_locks();
+        }
+        let has_pending_bound = bound && list.is_some() && !picks.pending_bound.is_empty();
+        if !has_pending_bound {
+            publish_heap_picks_state(host, picks, seq, ended, opened);
+            return;
+        }
     }
     // In a diagnostics build, the sweep: a share of the heap's buffer
     // slots at every pass, named or not, so that each is looked at once
@@ -2090,7 +3326,9 @@ fn update_heap_buffers(
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+    let mut alive = !slots.is_empty()
+        && !GONE.load(Ordering::Relaxed)
+        && crate::descriptor::host::device_removed().is_none();
     let mut touched: crate::host::FastMap<usize, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
     for (n, &index) in slots.iter().enumerate() {
         // For a slot of the sweep's share: whether the title wrote it
@@ -2100,9 +3338,15 @@ fn update_heap_buffers(
         let swept = (n >= named)
             .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
         let handle = heap.handle(index);
-        let view = handle.and_then(|handle| host.mirror(index, handle, true));
-        let now = match (&view, handle) {
-            (Some(view), Some(handle)) => {
+        let (view, made_dep) = match handle {
+            Some(handle) => host.mirror_with_dep(index, handle, true),
+            None => (None, None),
+        };
+        #[cfg(feature = "diagnostics")]
+        let keep_held =
+            view.is_none() && handle.is_some_and(|h| crate::slotfree::is_held(h) && host.is_made(index));
+        let watched = match (&view, handle) {
+            (Some(view), Some(_)) => {
                 // Every 64 views while the device lives (a cheap query).
                 if alive
                     && n % 64 == 63
@@ -2118,23 +3362,28 @@ fn update_heap_buffers(
                     tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
                     crate::host::log_removal_context();
                 }
-                // The copy the slot shows (`buffer_copy`), not the one
-                // the view's range alone would find.
-                crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
-                    let copy = found.map(|((shadow, address, len), _)| {
-                        #[cfg(feature = "diagnostics")]
-                        if host.shows(index, &shadow.buffer) == Some(false) {
-                            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-                        }
-                        (shadow.shared(), address, address + len)
-                    });
-                    Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+                // The copy the slot watches (`heap_view_copy_watched`), including
+                // bindless CBVs whose views are read by computed heap index.
+                crate::descriptor::host::heap_view_copy_watched(view).map(|(_found, watch)| {
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(((shadow, _, _), _)) = &_found
+                        && host.shows(index, &shadow.buffer) == Some(false)
+                    {
+                        HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                    }
+                    watch
                 })
             }
             _ => None,
         };
+        let now = picked_from_slot(
+            made_dep.map(|dep| (dep.shadow, dep.from, dep.to)),
+            watched,
+            view.as_ref().and(handle).and_then(crate::descriptor::entry_at),
+        );
         #[cfg(feature = "diagnostics")]
-        if let Some((written, seq_then, ended_then)) = swept
+        if !keep_held
+            && let Some((written, seq_then, ended_then)) = swept
             && let before = picks.slots.get(&index)
             && let Some(what) = Picks::unheard(before, view.is_some(), now.as_ref())
             && !written
@@ -2179,49 +3428,47 @@ fn update_heap_buffers(
             && let Some(Picked { copy: Some((shadow, from, to)), .. }) = &now
         {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
-            touched
-                .entry(key)
-                .and_modify(|e| {
-                    e.1 = e.1.min(*from);
-                    e.2 = e.2.max(*to);
-                })
-                .or_insert_with(|| (shadow.clone(), *from, *to));
+            merge_span_bounds(&mut touched, key, *from, *to, || shadow.clone());
         }
-        picks.update(index, now);
+        picks.replace(index, now);
+    }
+    if !full_frame_pass && !slots.is_empty() && opened_changed && !picks.uploaded_spans.is_empty() {
+        picks.collect_open_uploaded_locks();
     }
     // Per host copy, the span its picked views cover ([`Picks`]' own) on
     // the full frame pass, or only newly mirrored copies on incremental passes.
     let views = picks.views;
-    let spans = if full_frame_pass {
-        picks.published_spans()
-    } else {
-        touched.into_values().collect()
-    };
-    // Refresh can defer work on the list. Let heap destruction acquire
-    // HEAP_PICKS independently of that work.
+    let spans = picks.collect_pass_spans(pass, list.is_some(), full_frame_pass, touched);
+    publish_heap_picks_state(host, picks, seq, ended, opened);
     drop(kept);
-    if let Some(list) = list {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let span_count = spans.len();
+    let seen = LOGGED.load(Ordering::Relaxed);
+    let log_bytes = (u64::from(views) > seen + seen / 2)
+        .then(|| spans.iter().map(|s| s.2 - s.1).sum::<u64>());
+    if !spans.is_empty()
+        && let Some(list) = list
+    {
         for (shadow, from, to) in spans.iter() {
-            if shadow.unwatched() && !shadow.whole_due(frame) {
-                continue;
+            if should_refresh_heap_span(shadow.only_held(), shadow.unwatched(), bound, || {
+                shadow.whole_due(frame, pass.is_submit())
+            }) {
+                shadow.refresh_for_heap(list, *from, to - from, Ask::sized(Who::HeapViews, to - from), bound);
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
     }
     HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-    HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+    HEAP_PASS_VIEWS[1].fetch_add(span_count as u64, Ordering::Relaxed);
     HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
     HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    static LOGGED: AtomicU64 = AtomicU64::new(0);
     // The first pass and every growth of the set by half.
-    let seen = LOGGED.load(Ordering::Relaxed);
-    if u64::from(views) > seen + seen / 2 {
+    if let Some(bytes) = log_bytes {
         LOGGED.store(u64::from(views), Ordering::Relaxed);
         tracing::debug!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
-            mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
+            copies = span_count,
+            mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views picked by index: those of the heap made ready"
         );
@@ -2233,10 +3480,21 @@ pub(crate) fn flush_heap_buffers(runs: &[&HostList]) {
     if runs.is_empty() {
         return;
     }
-    let list = runs.first().copied();
+    let fallback = runs.first().copied();
+    let mut bound_heaps: crate::host::FastMap<u64, &HostList> = Default::default();
+    for &list in runs {
+        list.for_each_heap_buffer(|id| {
+            bound_heaps.entry(id).or_insert(list);
+        });
+    }
     crate::descriptor::for_each_view_heap(|heap, host| {
         if host.has_picks() {
-            update_heap_buffers(heap, host, list, false);
+            let bound_list = bound_heaps.get(&host.id()).copied();
+            let (list, pass) = match bound_list {
+                Some(l) => (Some(l), HeapPass::BoundSubmit),
+                None => (fallback, HeapPass::UnboundSubmit),
+            };
+            update_heap_buffers(heap, host, list, pass, false);
         }
     });
 }
@@ -4240,26 +5498,29 @@ impl State {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
+        list.note_heap_buffers(host.id());
         // The sweep is once per list, but every bound table must live until
         // execution, including a second heap bound after the first sweep.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
-        // One key per list, as textures have: no title resource is there.
+        // Sweep once per list for already-indexed heaps, but also initialize any
+        // newly bound heap that has never populated `HEAP_PICKS`.
         const ONCE: usize = usize::MAX - 0x5e;
-        if !list.first_use(ONCE) {
+        let first = list.first_use(ONCE);
+        if !first && host.has_picks() {
             return Some(gpu);
         }
         static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: Mutex<()> = Mutex::new(());
         let frame = crate::frame::current();
         if FRAME.load(Ordering::Acquire) < frame.saturating_add(1) {
-            // Serialize admitted passes through refresh so a later frame
-            // cannot overtake an earlier frame's copies.
+            // Serialize admitted full passes through refresh.
             let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
-            update_heap_buffers(heap, host, Some(list), admit_heap_pass_frame(&FRAME, frame));
+            let full = admit_heap_pass_frame(&FRAME, frame);
+            update_heap_buffers(heap, host, Some(list), HeapPass::BoundRecording, full);
         } else {
-            update_heap_buffers(heap, host, Some(list), false);
+            update_heap_buffers(heap, host, Some(list), HeapPass::BoundRecording, false);
         }
         Some(gpu)
     }
@@ -8218,7 +9479,7 @@ mod tests {
 
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {
-        let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
+        let (gone, kept) = (u64::MAX - 1, u64::MAX - 2);
         {
             let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
             let picks = guard.get_or_insert_with(Default::default);
@@ -8226,14 +9487,14 @@ mod tests {
             picks.insert(kept, Picks::default());
         }
 
-        forget_heap_at(gone);
+        forget_heap_id(gone);
 
         let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = guard.as_ref().expect("the cache is made");
         assert!(!picks.contains_key(&gone), "the destroyed heap's picks must go");
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
-        forget_heap_at(kept);
+        forget_heap_id(kept);
     }
 }
 
@@ -8290,16 +9551,46 @@ mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Picked, Picks, admit_heap_pass_frame};
+    use super::{PickTarget, Picked, Picks, admit_heap_pass_frame};
 
-    fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
+    impl PickTarget for Arc<u32> {
+        fn copy_key(&self) -> usize {
+            Arc::as_ptr(self) as usize
+        }
+
+        fn buffer_raw(&self) -> usize {
+            0
+        }
+
+        fn is_only_held(&self) -> bool {
+            false
+        }
+
+        fn is_ranged(&self) -> bool {
+            false
+        }
+
+        fn is_uploaded_object(&self) -> bool {
+            false
+        }
+
+        fn has_open_write_lock(&self) -> bool {
+            false
+        }
+
+        fn offset(&self, address: u64) -> u64 {
+            address
+        }
+    }
+
+    fn snap_sorted(picks: &mut Picks<Arc<u32>>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
             picks.published_spans().iter().map(|(s, from, to)| (**s, *from, *to)).collect();
         out.sort_unstable();
         out
     }
 
-    fn expected_from_slots(picks: &Picks<u32>) -> Vec<(u32, u64, u64)> {
+    fn expected_from_slots(picks: &Picks<Arc<u32>>) -> Vec<(u32, u64, u64)> {
         let mut by_id: std::collections::BTreeMap<u32, (u64, u64)> = Default::default();
         for picked in picks.slots.values() {
             if let Some((shadow, from, to)) = &picked.copy {
@@ -8317,50 +9608,50 @@ mod picks_tests {
 
     #[test]
     fn picks_cached_spans_skip_rebuild_on_unchanged_and_interior_updates() {
-        let mut picks = Picks::<u32>::default();
+        let mut picks = Picks::<Arc<u32>>::default();
         let a = Arc::new(1u32);
         let b = Arc::new(2u32);
 
-        picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
-        picks.update(1, Some(Picked { copy: Some((a.clone(), 200, 400)), watch: (200, 400), entry: Some(11) }));
-        picks.update(2, Some(Picked { copy: Some((b.clone(), 0, 64)), watch: (0, 64), entry: None }));
+        picks.replace(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
+        picks.replace(1, Some(Picked { copy: Some((a.clone(), 200, 400)), watch: (200, 400), entry: Some(11) }));
+        picks.replace(2, Some(Picked { copy: Some((b.clone(), 0, 64)), watch: (0, 64), entry: None }));
 
         let first = picks.published_spans();
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         assert_eq!(snap_sorted(&mut picks), vec![(1, 100, 500), (2, 0, 64)]);
 
         // Identical update is a complete no-op and keeps the exact same Arc.
-        picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
-        picks.update(99, None);
+        picks.replace(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
+        picks.replace(99, None);
         let second = picks.published_spans();
         assert!(Arc::ptr_eq(&first, &second));
 
         // Interior range change inside [100, 500) does not invalidate the cached snapshot.
-        picks.update(1, Some(Picked { copy: Some((a.clone(), 250, 350)), watch: (250, 350), entry: Some(11) }));
+        picks.replace(1, Some(Picked { copy: Some((a.clone(), 250, 350)), watch: (250, 350), entry: Some(11) }));
         let third = picks.published_spans();
         assert!(Arc::ptr_eq(&first, &third));
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
 
         // Expanding the outer bound invalidates and updates the snapshot.
-        picks.update(1, Some(Picked { copy: Some((a.clone(), 50, 600)), watch: (50, 600), entry: Some(11) }));
+        picks.replace(1, Some(Picked { copy: Some((a.clone(), 50, 600)), watch: (50, 600), entry: Some(11) }));
         let fourth = picks.published_spans();
         assert!(!Arc::ptr_eq(&first, &fourth));
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         assert_eq!(snap_sorted(&mut picks), vec![(1, 50, 600), (2, 0, 64)]);
 
         // Removing the outer-bound slot shrinks the span back to slot 0's [100, 500).
-        picks.update(1, None);
+        picks.replace(1, None);
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         assert_eq!(snap_sorted(&mut picks), vec![(1, 100, 500), (2, 0, 64)]);
 
         // Removing the last slot of copy `b` removes `b` from the snapshot.
-        picks.update(2, None);
+        picks.replace(2, None);
         assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         assert_eq!(snap_sorted(&mut picks), vec![(1, 100, 500)]);
         assert_eq!(picks.views, 1);
 
         // Removing the last remaining slot yields an empty snapshot.
-        picks.update(0, None);
+        picks.replace(0, None);
         assert_eq!(snap_sorted(&mut picks), Vec::<(u32, u64, u64)>::new());
         assert_eq!(picks.views, 0);
         assert!(picks.by_entry.is_empty());
@@ -8369,7 +9660,7 @@ mod picks_tests {
 
     #[test]
     fn picks_cached_spans_match_recomputation_across_churn() {
-        let mut picks = Picks::<u32>::default();
+        let mut picks = Picks::<Arc<u32>>::default();
         let copies: Vec<Arc<u32>> = (0..8u32).map(Arc::new).collect();
         let mut state: u64 = 0x1234_5678_9abc_def0;
         let mut next = || {
@@ -8394,20 +9685,20 @@ mod picks_tests {
                     entry: (next() % 2 == 0).then_some(slot % 16),
                 })
             };
-            picks.update(slot, now);
+            picks.replace(slot, now);
             assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
         }
     }
 
     #[test]
     fn invalidating_spans_releases_the_cache_reference_but_preserves_active_readers() {
-        let mut picks = Picks::<u32>::default();
+        let mut picks = Picks::<Arc<u32>>::default();
         let copy = Arc::new(1);
         let weak = Arc::downgrade(&copy);
-        picks.update(0, Some(Picked { copy: Some((copy, 10, 20)), watch: (10, 20), entry: None }));
+        picks.replace(0, Some(Picked { copy: Some((copy, 10, 20)), watch: (10, 20), entry: None }));
 
         let reader = picks.published_spans();
-        picks.update(0, None);
+        picks.replace(0, None);
         assert_eq!(*reader[0].0, 1);
         drop(reader);
         assert_eq!(weak.strong_count(), 0, "the invalidated cache still owns the removed copy");
@@ -8451,29 +9742,21 @@ mod picks_tests {
     }
 
     #[test]
-    fn picked_same_and_unheard_check_slot_fields() {
+    fn replace_and_unheard_check_slot_fields() {
         let a1 = Arc::new(1u32);
-        let a2 = Arc::new(1u32);
         let base = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
         let identical = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
         let diff_entry = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x2000), entry: Some(8) };
         let diff_watch = Picked { copy: Some((a1.clone(), 100, 200)), watch: (0x1000, 0x3000), entry: Some(7) };
-        let diff_arc = Picked { copy: Some((a2, 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
         let diff_range = Picked { copy: Some((a1.clone(), 100, 256)), watch: (0x1000, 0x2000), entry: Some(7) };
-        let no_copy = Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(7) };
 
-        assert!(base.same(&identical));
-        assert!(!base.same(&diff_entry));
-        assert!(!base.same(&diff_watch));
-        assert!(!base.same(&diff_arc));
-        assert!(!base.same(&diff_range));
-        assert!(!base.same(&no_copy));
-
-        let mut picks = Picks::<u32>::default();
-        picks.update(3, Some(base));
+        let mut picks = Picks::<Arc<u32>>::default();
+        picks.replace(3, Some(base));
 
         #[cfg(feature = "diagnostics")]
         {
+            let diff_arc = Picked { copy: Some((Arc::new(1u32), 100, 200)), watch: (0x1000, 0x2000), entry: Some(7) };
+            let no_copy = Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(7) };
             assert_eq!(Picks::unheard(picks.slots.get(&3), true, Some(&identical)), None);
             assert_eq!(Picks::unheard(picks.slots.get(&3), true, Some(&diff_arc)), Some(3));
             assert_eq!(Picks::unheard(picks.slots.get(&3), true, Some(&diff_range)), Some(4));
@@ -8483,13 +9766,18 @@ mod picks_tests {
         }
 
         let snap = picks.published_spans();
-        picks.update(3, Some(identical));
+        picks.replace(3, Some(identical));
         assert!(Arc::ptr_eq(&snap, &picks.published_spans()));
-        picks.update(3, Some(diff_entry));
+        picks.replace(3, Some(diff_watch));
+        assert!(Arc::ptr_eq(&snap, &picks.published_spans()));
+        assert!(!picks.by_watch.contains_key(&(0x1000, 0x2000)));
+        assert!(picks.by_watch.contains_key(&(0x1000, 0x3000)));
+        picks.replace(3, Some(diff_entry));
+        assert!(Arc::ptr_eq(&snap, &picks.published_spans()));
         assert!(!picks.by_entry.contains(&(7, 3)));
         assert!(picks.by_entry.contains(&(8, 3)));
         let snap = picks.published_spans();
-        picks.update(3, Some(diff_range));
+        picks.replace(3, Some(diff_range));
         assert!(!Arc::ptr_eq(&snap, &picks.published_spans()));
     }
 
@@ -8502,14 +9790,14 @@ mod picks_tests {
         const UNCHANGED_UPDATES: usize = 1_000;
 
         let copies: Vec<Arc<u32>> = (0..COPIES as u32).map(Arc::new).collect();
-        let mut picks = Picks::<u32>::default();
+        let mut picks = Picks::<Arc<u32>>::default();
         for slot in 0..SLOTS {
             let copy_idx = (slot as usize) % COPIES;
             let slot_in_copy = u64::from(slot / COPIES as u32);
             let from = slot_in_copy * 256;
             let to = from + 1024;
             let watch_base = (copy_idx as u64) * 0x1_0000;
-            picks.update(
+            picks.replace(
                 slot,
                 Some(Picked {
                     copy: Some((copies[copy_idx].clone(), from, to)),
@@ -8569,7 +9857,7 @@ mod picks_tests {
                 let from = slot_in_copy * 256;
                 let to = from + 1024;
                 let watch_base = (copy_idx as u64) * 0x1_0000;
-                picks.update(
+                picks.replace(
                     slot,
                     Some(Picked {
                         copy: Some((copies[copy_idx].clone(), from, to)),
