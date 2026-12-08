@@ -34,6 +34,7 @@ Options:
   --setup                  Run linux/setup.sh before launching
   --rebuild                Build larp.exe from this checkout (linux/build.sh) first, then run it
   --profile <name>         Binary profile: release (default), diag, or tracy
+  --log-level=<level>      Set LARP_LOG for this run (off, error, warn, info, debug, trace)
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
   --no-netns               Run in host network namespace instead of unshare --net
   --no-tail                Do not stream play.log to stdout while running
@@ -64,6 +65,22 @@ while [[ $# -gt 0 ]]; do
       fi
       PROFILE="$2"
       shift 2
+      ;;
+    --log-level|--log-level=*)
+      if [[ "$1" == --log-level ]]; then
+        shift
+        level="${1-}"
+      else
+        level="${1#--log-level=}"
+      fi
+      case "$level" in
+        off|error|warn|info|debug|trace) export LARP_LOG="$level" ;;
+        *)
+          printf 'error: --log-level requires off, error, warn, info, debug, or trace.\n' >&2
+          exit 1
+          ;;
+      esac
+      shift
       ;;
     --gpu)
       if [[ $# -lt 2 ]]; then
@@ -879,6 +896,7 @@ LOCAL_CACHE_DIR:              $LOCAL_CACHE_DIR
 PRESSURE_VESSEL_FILESYSTEMS_RW=${PRESSURE_VESSEL_FILESYSTEMS_RW:-}
 LARP_CACHE_DIR:               $LARP_CACHE_DIR
 LARP_DATA_DIR:                $LARP_DATA_DIR
+LARP_LOG:                     ${LARP_LOG-}
 LARP_SHADER_REPLACE:          ${LARP_SHADER_REPLACE:-}
 LARP_DLSS_PATH:               ${LARP_DLSS_PATH:-}
 LARP_FSR_PATH:                ${LARP_FSR_PATH:-}
