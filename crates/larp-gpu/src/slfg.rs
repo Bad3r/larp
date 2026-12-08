@@ -719,7 +719,9 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
-    /// The input copies tagged last: kept until a later present.
+    /// Whether `BUFFER_HUDLESS_COLOR` was tagged on the previous frame.
+    hudless_tagged: bool,
+    /// The input & hudless copies tagged last: kept until later presents finish.
     kept: Vec<Box<dyn std::any::Any + Send>>,
 }
 
@@ -732,10 +734,15 @@ static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
-/// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
-/// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+/// `size` (the back buffer's): the frame's constants and tags (depth, motion
+/// vectors, and optional HUD-less color buffer), and frame generation switched
+/// as the layer's setting asks. Call only on a swap chain that is Streamline's
+/// ([`live`]).
+pub(crate) fn before_present(
+    frame: u64,
+    size: [u32; 2],
+    hudless: Option<crate::hudless::HudlessCopy>,
+) {
     if !live() {
         return;
     }
@@ -758,6 +765,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
+    let hudless = hudless.filter(|h| {
+        // Streamline requires BUFFER_HUDLESS_COLOR to match the back buffer dimensions.
+        // SAFETY: a live D3D12 texture.
+        let desc = unsafe { h.texture.GetDesc() };
+        desc.Width as u32 == size[0] && desc.Height == size[1]
+    });
     let tagged = match &inputs {
         Some(f) => {
             let constants = f.constants();
@@ -768,10 +781,28 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             }
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-            let tags = [
-                abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-                abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-            ];
+            let mut hud_res = hudless.as_ref().map(|h| abi::Resource::texture(h.texture.as_raw(), INPUT_STATE));
+            let mut tags = Vec::with_capacity(3);
+            tags.push(abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)));
+            tags.push(abi::ResourceTag::new(
+                &mut vectors,
+                abi::BUFFER_MOTION_VECTORS,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(f.vectors_size),
+            ));
+            if let Some(ref mut hud) = hud_res {
+                tags.push(abi::ResourceTag::new(hud, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+                state.hudless_tagged = true;
+                once!(info, size = ?size, "Streamline: HUD-less color buffer tagged for UI exclusion");
+            } else if state.hudless_tagged {
+                tags.push(abi::ResourceTag::new(
+                    std::ptr::null_mut(),
+                    abi::BUFFER_HUDLESS_COLOR,
+                    abi::VALID_UNTIL_PRESENT,
+                    abi::Extent::sized(size),
+                ));
+                state.hudless_tagged = false;
+            }
             // SAFETY: tags of live textures of ours in their state of rest;
             // the lists that wrote them were submitted before this present.
             let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -783,6 +814,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
                 render = ?f.render,
                 motion_vectors = ?f.vectors_size,
                 back_buffer = ?size,
+                hudless = hud_res.is_some(),
                 camera = f.camera,
                 near = constants.camera_near,
                 far = constants.camera_far,
@@ -798,18 +830,20 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             if state.on {
                 // No upscaling this frame (a menu, a load): what was tagged
                 // may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
                     .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
                 // SAFETY: null tags.
                 unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+                state.hudless_tagged = false;
             }
             false
         }
     };
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
-        if state.kept.len() > 4 {
+        state.kept.push(Box::new((f.keep, hudless)));
+        let keep_max = buffers().max(4) as usize + 2;
+        while state.kept.len() > keep_max {
             state.kept.remove(0);
         }
     }
@@ -982,7 +1016,10 @@ pub(crate) fn status() -> Option<String> {
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
-        Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
+        Some(s) if s.on => {
+            let hud = if s.hudless_tagged { ", HUD-less" } else { "" };
+            format!("DLSS-G through Streamline: {}x (shown {}x{hud}).", s.generated + 1, FG_PER.load(Relaxed))
+        }
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
     };
     drop(state);
