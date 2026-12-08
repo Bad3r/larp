@@ -14450,6 +14450,8 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            #[cfg(not(feature = "diagnostics"))]
+            crate::rt::profile_report(line_frames);
             crate::shadow::memory_line();
             run_every_report();
             #[cfg(feature = "diagnostics")]
