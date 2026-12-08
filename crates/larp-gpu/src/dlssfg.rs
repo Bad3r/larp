@@ -2446,15 +2446,8 @@ pub(crate) fn present(
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 gen_list.ResourceBarrier(&to_write);
-                // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
-                if let Some(hudless) = &hudless {
-                    gen_list.ResourceBarrier(&[transition(
-                        &hudless.texture,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
-                }
+                // The colour without the interface (`crate::hudless`) already rests in
+                // shader-read state (`HUDLESS_REST`), matching `depth` and `vectors`.
                 gen_zones.mark(gen_list, feature.made_for.generator.card_name());
                 match &feature.of {
                     Of::Ngx(ngx) => {
@@ -2544,13 +2537,6 @@ pub(crate) fn present(
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
                 gen_list.ResourceBarrier(&to_show);
-                if let Some(hudless) = &hudless {
-                    gen_list.ResourceBarrier(&[transition(
-                        &hudless.texture,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
                 gen_list.ResourceBarrier(&[transition(
                     &pictures.kept,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
