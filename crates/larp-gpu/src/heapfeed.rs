@@ -56,7 +56,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -553,9 +552,9 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(crate) fn trim_uploads(finished: u64, now: u64) {
+pub(crate) fn trim_uploads(finished: u64, copy_done: u64, now: u64) {
     let released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now),
+        Ok(mut feed) => feed.staging.trim(finished, copy_done, now),
         Err(_) => return,
     };
     if !released.is_empty() {
@@ -2204,13 +2203,15 @@ pub(crate) fn queued() -> bool {
 
 /// Invokes `on_taken(arena)` once per original staging cut represented by
 /// `queued` (accounting for coalesced [`Queued::pieces`]).
-fn take_queued_pieces<T>(
-    queued: &[T],
-    mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
+fn take_queued_pieces<I>(
+    queued: I,
+    mut arena_and_pieces: impl FnMut(&I::Item) -> (Option<usize>, u32),
     mut on_taken: impl FnMut(Option<usize>),
-) {
+) where
+    I: IntoIterator,
+{
     for q in queued {
-        let (arena, pieces) = arena_and_pieces(q);
+        let (arena, pieces) = arena_and_pieces(&q);
         for _ in 0..pieces {
             on_taken(arena);
         }
@@ -2218,8 +2219,9 @@ fn take_queued_pieces<T>(
 }
 
 /// Drains `pending_small` into `queued` (allocating upload memory unlocked if
-/// needed) and returns `(queued, card_buffer)` for submission `number`.
-fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+/// needed) and returns `(queued, card_buffer)`. The staging pieces stay
+/// waiting until [`finish_send`] marks them with the copy fence.
+fn drain_for_send() -> Option<(Vec<Queued>, ID3D12Resource)> {
     let mut made: Option<Made> = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
@@ -2253,7 +2255,6 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         None
     } else {
         let queued = std::mem::take(&mut guard.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
         guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
     };
     drop(guard);
@@ -2262,46 +2263,30 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     out
 }
 
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = drain_for_send(number)?;
+/// Drains queued fed-heap copies so `Host::drain_copies_for` can partition
+/// and submit them on the main copy queue, followed by [`finish_send`] once
+/// the copy fence values are known.
+pub(crate) fn take_for_send() -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (queued, buffer) = drain_for_send()?;
     if crate::cardzones::times() {
         lie(&queued);
     }
     Some((queued, buffer))
 }
 
-/// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), in the order queued, the staging
-/// pieces taken by `number`. The submission's queue goes behind them where
-/// its lists are sent (`Host::behind_copies`).
-pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = drain_for_send(number) else { return };
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
-    // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
-    // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
-    let copies: Vec<CopyRef<'_>> = queued
-        .iter()
-        .map(|q| CopyRef {
-            class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
-    host.copy_send_refs(number, &copies);
-    // A buffer of its own is kept until this submission has finished (its
-    // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
-        }
-    }
+/// Marks the staging arena cuts of `queued` as taken by main copy-queue
+/// fence `copy_fence`. Must be called for every item drained by
+/// [`take_for_send`] so `Staging::waiting` stays balanced.
+pub(crate) fn finish_send<'a>(
+    queued: impl IntoIterator<Item = &'a Queued>,
+    copy_fence: u64,
+) {
+    let mut feed = feed();
+    take_queued_pieces(
+        queued,
+        |q| (q.arena, q.pieces),
+        |arena| feed.staging.taken_copy(arena, copy_fence),
+    );
 }
 
 #[cfg(test)]
