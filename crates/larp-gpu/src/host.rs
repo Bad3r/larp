@@ -2639,12 +2639,19 @@ pub fn on_report(report: fn()) {
 }
 
 /// What the runtime prints with each report in every build, release too
-/// (`larp-hle` gameinput's line).
-static ON_EVERY_REPORT: OnceLock<fn()> = OnceLock::new();
+/// (`larp-hle` gameinput's line and loader fallback stats).
+static ON_EVERY_REPORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
-/// Sets what the runtime prints with each report, in every build.
+/// Adds to what the runtime prints with each report, in every build.
 pub fn on_every_report(report: fn()) {
-    let _ = ON_EVERY_REPORT.set(report);
+    ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).push(report);
+}
+
+fn run_every_report() {
+    let reports = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for report in reports {
+        report();
+    }
 }
 
 /// What each of the layer's threads that does a frame's work beside the
@@ -15620,9 +15627,7 @@ impl Meter {
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
-            if let Some(report) = ON_EVERY_REPORT.get() {
-                report();
-            }
+            run_every_report();
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(line_frames);
@@ -19797,6 +19802,29 @@ mod tests {
         list.close();
         list.reset();
         assert_eq!(std::sync::Arc::strong_count(&token), 1);
+    }
+
+    #[test]
+    fn on_every_report_invokes_all_registered_callbacks() {
+        use std::sync::atomic::AtomicUsize;
+
+        static FIRST: AtomicUsize = AtomicUsize::new(0);
+        static SECOND: AtomicUsize = AtomicUsize::new(0);
+        fn hit_first() {
+            FIRST.fetch_add(1, Ordering::Relaxed);
+        }
+        fn hit_second() {
+            SECOND.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let before_first = FIRST.load(Ordering::Relaxed);
+        let before_second = SECOND.load(Ordering::Relaxed);
+        super::on_every_report(hit_first);
+        super::on_every_report(hit_second);
+        super::run_every_report();
+
+        assert!(FIRST.load(Ordering::Relaxed) > before_first);
+        assert!(SECOND.load(Ordering::Relaxed) > before_second);
     }
 }
 
