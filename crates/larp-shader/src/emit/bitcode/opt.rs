@@ -66,10 +66,23 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Exact CFG clean-up (empty trampoline threading, single-predecessor block
+/// fusion) and shallow cross-block [`REUSE`] cap for cheap 1-cycle ops in
+/// large shaders (`> 256` blocks). Controlled by `LARP_OPT_CFG_MERGE` (default
+/// ON, opt-out `=0`) or bit `128` of `LARP_SHADER_OPT`.
+pub const CFG_MERGE: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+
+/// Block count above which [`CFG_MERGE`] caps cross-block [`REUSE`] of cheap
+/// 1-cycle ALU/cast/handle values to avoid register-pressure live-range blowup
+/// in large ray-tracing shaders.
+const CHEAP_REUSE_BLOCK_THRESHOLD: usize = 256;
+/// Maximum dominator-tree depth delta for cross-block [`REUSE`] of cheap
+/// values when the [`CHEAP_REUSE_BLOCK_THRESHOLD`] cap is active.
+const CHEAP_REUSE_MAX_DEPTH: u32 = 2;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -303,6 +316,32 @@ impl InstSet {
             self.len = 0;
         }
     }
+
+    /// Replaces `old` (currently stored with `hash`) by `new` in place.
+    fn replace(&mut self, hash: u64, old: u32, new: u32) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let cur = self.slots[idx].1;
+            debug_assert_ne!(cur, EMPTY_SLOT, "InstSet::replace of absent entry");
+            if cur == EMPTY_SLOT {
+                return;
+            }
+            if cur == old {
+                self.slots[idx].1 = new;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+enum KnownUndo {
+    Remove(u64, u32),
+    Restore(u64, u32, u32),
 }
 
 /// Precomputed per-function flags for [`Module::merge`]'s [`FIXED`] pass so
@@ -457,37 +496,36 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
-            .then(|| self.effects());
+        let merge_passes = passes & (FOLD | REUSE | FACTS | LOADS | FIXED);
+        let effects = (merge_passes != 0 || passes & DEAD != 0).then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-            let effects = effects.as_deref().expect("effects computed");
+        if merge_passes != 0 || passes & CFG_MERGE != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(passes, effects);
-                let mut reached = None;
+                let mut changed = merge_passes != 0
+                    && self.merge(passes, effects.as_deref().expect("effects computed"));
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
-                    let pruned = self.prune();
-                    changed |= pruned;
-                    if changed {
-                        dead_clean = false;
-                    }
+                    changed |= self.prune();
+                }
+                if changed {
+                    dead_clean = false;
+                }
+                if passes & (FOLD | CFG_MERGE) != 0 {
+                    let mut reached = None;
                     if passes & DEAD != 0 && !dead_clean {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
+                        let effects = effects.as_deref().expect("effects computed");
                         reached = Some(self.drop_dead_insts(effects));
                         dead_clean = true;
                     }
-                    let simplified = self.simplify_cfg(reached);
-                    if simplified {
+                    if self.simplify_cfg(reached) {
                         dead_clean = false;
+                        changed = true;
                     }
-                    changed |= simplified;
-                } else if changed {
-                    dead_clean = false;
                 }
                 if !changed {
                     break;
@@ -1051,6 +1089,30 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// Whether `i` is a cheap 1-cycle ALU, cast, extract, or descriptor-handle
+    /// operation whose cross-block [`REUSE`] live range [`CFG_MERGE`] caps in
+    /// large shaders (`> 256` blocks) to avoid register spilling. Expensive
+    /// pure ops (`cbufferLoadLegacy`, `getDimensions`, divisions/remainders,
+    /// math calls, constant loads) always remain globally reusable.
+    fn is_cheap_reuse(&self, i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+            Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => true,
+            Op::Call(f, _) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                matches!(
+                    name,
+                    "createHandle"
+                        | "createHandleFromBinding"
+                        | "createHandleFromHeap"
+                        | "annotateHandle"
+                )
+            }
+            _ => false,
+        }
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
@@ -1058,6 +1120,8 @@ impl Module {
             return false;
         }
         let tree = self.dominator_tree();
+        let cap_cheap_reuse =
+            passes & CFG_MERGE != 0 && tree.order.len() > CHEAP_REUSE_BLOCK_THRESHOLD;
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -1100,23 +1164,27 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
-        let mut known_undo: Vec<(u64, u32)> = Vec::new();
+        let mut known_undo: Vec<KnownUndo> = Vec::new();
+        let mut def_depth = vec![0u32; self.insts.len()];
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
-            Enter(usize),
+            Enter(usize, u32),
             Leave(usize, usize, usize),
         }
-        let mut steps = vec![Step::Enter(0)];
+        let mut steps = vec![Step::Enter(0, 0)];
         while let Some(step) = steps.pop() {
-            let b = match step {
-                Step::Enter(b) => b,
+            let (b, depth) = match step {
+                Step::Enter(b, depth) => (b, depth),
                 Step::Leave(known_mark, bits_mark, cmp_mark) => {
-                    for (hash, idx) in known_undo.drain(known_mark..) {
-                        known.remove(hash, idx);
+                    for undo in known_undo.drain(known_mark..).rev() {
+                        match undo {
+                            KnownUndo::Remove(hash, idx) => known.remove(hash, idx),
+                            KnownUndo::Restore(hash, cur, prev) => known.replace(hash, cur, prev),
+                        }
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -1216,12 +1284,31 @@ impl Module {
                 };
                 if unchanging {
                     match known.get_or_insert(&self.insts, &self.types, i) {
+                        Lookup::Hit(V::Inst(first)) => {
+                            let shallow = !cap_cheap_reuse
+                                || !self.is_cheap_reuse(i)
+                                || depth.saturating_sub(def_depth[first as usize])
+                                    <= CHEAP_REUSE_MAX_DEPTH;
+                            if shallow {
+                                repl[i as usize] = Some(V::Inst(first));
+                                changed = true;
+                                continue;
+                            }
+                            if let Some(hash) = inst_key_hash(&self.insts, &self.types, i) {
+                                known.replace(hash, first, i);
+                                def_depth[i as usize] = depth;
+                                known_undo.push(KnownUndo::Restore(hash, i, first));
+                            }
+                        }
                         Lookup::Hit(first) => {
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
                         }
-                        Lookup::Inserted(hash) => known_undo.push((hash, i)),
+                        Lookup::Inserted(hash) => {
+                            def_depth[i as usize] = depth;
+                            known_undo.push(KnownUndo::Remove(hash, i));
+                        }
                         Lookup::Unkeyable => {}
                     }
                 }
@@ -1248,7 +1335,7 @@ impl Module {
             }
             steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
             for &c in tree.children[b].iter().rev() {
-                steps.push(Step::Enter(c));
+                steps.push(Step::Enter(c, depth + 1));
             }
         }
         if !changed {
@@ -2112,11 +2199,16 @@ impl Module {
             used[old - 1]
         });
         let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            V::Global(g) if used.get(g as usize).copied() == Some(true) => {
+                V::Global(new[g as usize])
+            }
             v => v,
         };
-        for inst in &mut self.insts {
-            map_operands(&mut inst.op, renumber);
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, renumber);
+            }
         }
         for md in &mut self.mds {
             if let MdDef::Value(_, v) = md {
@@ -2160,13 +2252,17 @@ impl Module {
             .enumerate()
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
-        // Instructions that left their block keep a stale number: nothing
-        // reads them again.
-        for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
+        // Only live instructions still in `self.blocks` are read again; dead
+        // instructions left in `self.insts` may hold stale function indices
+        // after an earlier dead-code pass shrank `self.funcs`.
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in &blk.body {
+                if let Op::Call(f, _) = &mut insts[i as usize].op
+                    && let Some(&true) = used.get(*f as usize)
+                {
+                    *f = new[*f as usize];
+                }
             }
         }
         for md in &mut self.mds {
@@ -2510,6 +2606,47 @@ mod tests {
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    #[test]
+    fn repeated_drop_dead_after_cfg_merge_does_not_oob_on_stale_insts() {
+        let mut m = Module::default();
+        let void = m.void();
+        let _i1t = m.int(1);
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let f_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(f_ty);
+        let f_live = m.function("dx.op.liveFn", f_ty, Some(Attr::ReadNone), false);
+        let f_dead_first = m.function("dx.op.deadFirst", f_ty, Some(Attr::ReadNone), false);
+        let arr_ty = m.array(2, i32t);
+        let c0 = m.i32(0);
+        let tbl_init = m.aggregate(arr_ty, &[c0, c0]);
+        let dead_tbl = m.constant_global("dead_tbl_end", tbl_init);
+
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let p = m.element(b0, dead_tbl, c0);
+        let _dead_load = m.load(b0, p);
+        let _dead_last_fn = m.call(b0, f_dead_first, vec![c0]);
+        let kept = m.call(b0, f_live, vec![c0]);
+        let phi_dead = m.phi(b2, i32t);
+        let dead_in_b1 = m.bin(b1, Bin::Add, kept, c0);
+        let cond = m.bool(true);
+        m.terminate(b0, Term::CondBr(cond, b1, b2));
+        m.terminate(b1, Term::Br(b2));
+        m.set_phi(phi_dead, vec![(dead_in_b1, b1), (c0, b0)]);
+        m.terminate(b2, Term::Ret);
+
+        // First drop_dead removes dead_tbl (last global) and deadFirst (last fn),
+        // leaving stale indices inside `self.insts`; a subsequent CFG merge +
+        // drop_dead must not panic on those stale `self.insts` entries.
+        m.optimise(DEAD);
+        m.optimise(ALL);
+        assert!(m.funcs.iter().any(|f| f.name == "main"));
     }
 
     #[test]
@@ -3221,8 +3358,23 @@ mod tests {
     }
 
     #[test]
+    fn cfg_merge_alone_coalesces_an_unconditional_chain() {
+        let mut k = kit();
+        let exit = k.m.new_block();
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        k.m.terminate(k.b, Term::Br(exit));
+        k.m.call(exit, k.writes, vec![k0, k1]);
+        k.m.terminate(exit, Term::Ret);
+
+        k.m.optimise(CFG_MERGE);
+        assert!(matches!(k.m.blocks[k.b].term, Some(Term::Ret)));
+        assert_eq!(stores(&k.m, k.b), [[k0, k1]]);
+        k.m.write();
+    }
+
+    #[test]
     fn optimise_single_pass_flags_do_not_panic() {
-        for flag in [DEAD, FOLD, FIRST, 0] {
+        for flag in [DEAD, FOLD, FIRST, CFG_MERGE, 0] {
             let mut m = build_random_module(7);
             m.optimise(flag);
             m.write();
