@@ -20,6 +20,829 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 
+const MESH_LDS_LIMIT: u32 = 28 * 1024;
+
+/// Dynamic mesh output counts extracted from a console mesh shader's single
+/// `s_sendmsg(GS_ALLOC_REQ)` under `LARP_MESH_DYNAMIC_COUNTS` (default ON).
+#[derive(Debug, Clone)]
+struct MeshDynamicPlan {
+    /// All-lane predecessor block of the single `GS_ALLOC_REQ` block.
+    pre_b: usize,
+    /// IR value holding the vertex count (bits 0..10 of M0) defined in a block
+    /// dominating `pre_b`.
+    v_val: Value,
+    /// IR value holding the primitive count (bits 12..22 of M0) defined in a
+    /// block dominating `pre_b`. May equal `v_val` when one SGPR is reused.
+    p_val: Value,
+    /// Optional uniform `bad` condition (when RDNA2 forces dummy `(1, 1)` and
+    /// exports a single culled primitive). When proven exact, emits `(0, 0)`.
+    bad_bool: Option<Bool>,
+    /// Scratch LDS dword index `[slot, slot + 1]` used to broadcast thread 0's
+    /// `(v_out, p_out)` across the threadgroup when counts are not provably
+    /// threadgroup-uniform.
+    broadcast_slot: Option<u32>,
+}
+
+/// Immediate dominators and RPO order over the structurised DXIL CFG
+/// (`st.exits`). Returns `None` if the CFG has an indirect exit.
+fn structured_doms(
+    st: &Structured,
+) -> Option<(
+    Vec<usize>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<Vec<usize>>,
+    Vec<Vec<usize>>,
+)> {
+    let n = st.exits.len();
+    let mut succs = vec![Vec::new(); n];
+    let mut preds = vec![Vec::new(); n];
+    for (b, e) in st.exits.iter().enumerate() {
+        match *e {
+            LaneExit::Jump(t) => {
+                succs[b].push(t);
+                preds[t].push(b);
+            }
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } => {
+                succs[b].push(taken);
+                preds[taken].push(b);
+                if not_taken != taken {
+                    succs[b].push(not_taken);
+                    preds[not_taken].push(b);
+                }
+            }
+            LaneExit::End => {}
+            LaneExit::Indirect => return None,
+        }
+    }
+    let mut visited = vec![false; n];
+    let mut post = Vec::with_capacity(n);
+    let mut stack = vec![(0usize, 0usize)];
+    visited[0] = true;
+    while let Some((b, idx)) = stack.pop() {
+        if idx < succs[b].len() {
+            stack.push((b, idx + 1));
+            let next = succs[b][idx];
+            if !visited[next] {
+                visited[next] = true;
+                stack.push((next, 0));
+            }
+        } else {
+            post.push(b);
+        }
+    }
+    post.reverse();
+    let order = post;
+    let mut rpo = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        rpo[b] = i;
+    }
+    let mut idom = vec![usize::MAX; n];
+    idom[0] = 0;
+    let intersect = |idom: &[usize], rpo: &[usize], mut a: usize, mut b: usize| -> usize {
+        while a != b {
+            while rpo[a] > rpo[b] {
+                a = idom[a];
+            }
+            while rpo[b] > rpo[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().skip(1) {
+            let mut new_idom = usize::MAX;
+            for &q in &preds[b] {
+                if idom[q] != usize::MAX {
+                    new_idom = if new_idom == usize::MAX {
+                        q
+                    } else {
+                        intersect(&idom, &rpo, new_idom, q)
+                    };
+                }
+            }
+            if new_idom != usize::MAX && idom[b] != new_idom {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    Some((order, rpo, idom, succs, preds))
+}
+
+/// Checks whether block `a` dominates block `b` given immediate dominators.
+fn dominates_in(idom: &[usize], a: usize, mut b: usize) -> bool {
+    loop {
+        if b == a {
+            return true;
+        }
+        if b >= idom.len() || idom[b] == b || idom[b] == usize::MAX {
+            return false;
+        }
+        b = idom[b];
+    }
+}
+
+/// Strict structural analysis for `LARP_MESH_DYNAMIC_COUNTS`: extracts
+/// dynamic `(v_val, p_val)` (and optional provably exact `bad_bool` -> `(0, 0)`)
+/// from a console mesh shader's single `s_sendmsg(GS_ALLOC_REQ)`. Returns `None`
+/// if any precondition fails, falling back cleanly to static `mesh_prologue`.
+fn find_mesh_dynamic_plan(
+    p: &Program,
+    st: &Structured,
+    io: &Io,
+    ms: &crate::native::MeshIo,
+    bad: &HashMap<Value, Why>,
+    lds_dwords: &mut u32,
+) -> Option<MeshDynamicPlan> {
+    if ms.topology != 2 || ms.threads > 128 || ms.max_vertices > 256 || ms.max_primitives > 256 {
+        return None;
+    }
+    let all = all_lane_blocks(st)?;
+    let (_, st_rpo, st_idom, st_succs, st_preds) = structured_doms(st)?;
+
+    let alloc_sites: Vec<(usize, usize)> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, blk)| {
+            blk.insts.iter().enumerate().filter_map(move |(i, inst)| {
+                (inst.name() == "s_sendmsg"
+                    && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ))
+                .then_some((b, i))
+            })
+        })
+        .collect();
+    if alloc_sites.len() != 1 {
+        return None;
+    }
+    let (alloc_b, alloc_i) = alloc_sites[0];
+    if st_rpo[alloc_b] == usize::MAX {
+        return None;
+    }
+
+    if p.blocks[alloc_b].preds.len() != 1 || st_preds[alloc_b].len() != 1 {
+        return None;
+    }
+    let pre_b = p.blocks[alloc_b].preds[0];
+    if st_preds[alloc_b][0] != pre_b || st_rpo[pre_b] == usize::MAX {
+        return None;
+    }
+    if !all.get(pre_b).copied().unwrap_or(false) {
+        return None;
+    }
+    let pre_insts = &p.blocks[pre_b].insts;
+    if pre_insts.len() < 2 {
+        return None;
+    }
+    if pre_insts.last()?.name() != "s_cbranch_execz" {
+        return None;
+    }
+    let cmpx = &pre_insts[pre_insts.len() - 2];
+    if cmpx.name() != "v_cmpx_eq_u32" {
+        return None;
+    }
+    let Fields::Valu(cmpx_v) = &cmpx.fields else {
+        return None;
+    };
+    let is_zero_op = |op: &Operand| matches!(op, Operand::Const(128) | Operand::Literal(0));
+    let is_vec_op = |op: &Operand| matches!(op, Operand::Vector { .. });
+    if !(cmpx_v.src.len() >= 2
+        && ((is_zero_op(&cmpx_v.src[0]) && is_vec_op(&cmpx_v.src[1]))
+            || (is_vec_op(&cmpx_v.src[0]) && is_zero_op(&cmpx_v.src[1]))))
+    {
+        return None;
+    }
+    match st.exits[pre_b] {
+        LaneExit::Branch {
+            taken, not_taken, ..
+        } if taken == alloc_b || not_taken == alloc_b => {}
+        _ => return None,
+    }
+
+    let reaches_self = |succ_fn: &dyn Fn(usize) -> Vec<usize>| -> bool {
+        let mut vis = vec![false; p.blocks.len()];
+        let mut stack = succ_fn(pre_b);
+        while let Some(u) = stack.pop() {
+            if u == pre_b {
+                return true;
+            }
+            if !vis[u] {
+                vis[u] = true;
+                stack.extend(succ_fn(u));
+            }
+        }
+        false
+    };
+    if reaches_self(&|b| st_succs[b].clone())
+        || reaches_self(&|b| p.blocks[b].exit.successors().into_iter().collect())
+    {
+        return None;
+    }
+    let ir_rpo = {
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut place = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            place[b] = n;
+        }
+        place
+    };
+    {
+        let mut vis = vec![false; p.blocks.len()];
+        let mut stack = Vec::new();
+        if pre_b != 0 {
+            vis[0] = true;
+            stack.push(0usize);
+        }
+        while let Some(u) = stack.pop() {
+            let succs = &st_succs[u];
+            if succs.is_empty() {
+                return None;
+            }
+            if let LaneExit::Jump(t) = st.exits[u]
+                && (st_rpo[t] <= st_rpo[u] || ir_rpo[t] <= ir_rpo[u])
+            {
+                return None;
+            }
+            for &s in succs {
+                if s != pre_b && !vis[s] {
+                    vis[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+    }
+    if pre_insts
+        .iter()
+        .any(|i| matches!(i.fields, Fields::Exp { .. }))
+    {
+        return None;
+    }
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if st_rpo[b] == usize::MAX {
+            continue;
+        }
+        if blk
+            .insts
+            .iter()
+            .any(|i| matches!(i.fields, Fields::Exp { .. }))
+            && !dominates_in(&st_idom, pre_b, b)
+        {
+            return None;
+        }
+    }
+
+    let mut def_inst: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut def_phi: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (pi, phi) in blk.phis.iter().enumerate() {
+            def_phi.insert(phi.value, (b, pi));
+        }
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                def_inst.insert(v, (b, ii));
+            }
+        }
+    }
+    let def_block_of = |v: Value| -> Option<usize> {
+        def_inst
+            .get(&v)
+            .map(|&(b, _)| b)
+            .or_else(|| def_phi.get(&v).map(|&(b, _)| b))
+    };
+    let val_dominates_pre = |v: Value| -> bool {
+        !bad.contains_key(&v)
+            && !st.masks.contains_key(&v)
+            && def_block_of(v).is_none_or(|b| dominates_in(&st_idom, b, pre_b))
+    };
+
+    let m0_val = p.blocks[alloc_b].insts[alloc_i].read(Reg::S(crate::ir::M0))?;
+    let mut cur = m0_val;
+    for _ in 0..4 {
+        let Some(&(b, i)) = def_inst.get(&cur) else {
+            break;
+        };
+        let inst = &p.blocks[b].insts[i];
+        if inst.name() == "s_mov_b32"
+            && let Fields::Sop { src, .. } = &inst.fields
+            && let Some(Operand::Scalar { code, .. }) = src.first()
+            && *code != NULL
+            && let Some(next) = inst.read(Reg::S(*code))
+        {
+            cur = next;
+            continue;
+        }
+        break;
+    }
+    let &(ob, oi) = def_inst.get(&cur)?;
+    let or_inst = &p.blocks[ob].insts[oi];
+    if or_inst.name() != "s_or_b32" {
+        return None;
+    }
+    let Fields::Sop { src: or_src, .. } = &or_inst.fields else {
+        return None;
+    };
+    if or_src.len() != 2 {
+        return None;
+    }
+    let scalar_read = |inst: &Inst, op: &Operand| -> Option<Value> {
+        match *op {
+            Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)),
+            _ => None,
+        }
+    };
+    let a_val = scalar_read(or_inst, &or_src[0])?;
+    let b_val = scalar_read(or_inst, &or_src[1])?;
+    let unwrap_lshl12 = |v: Value| -> Option<Value> {
+        let &(sb, si) = def_inst.get(&v)?;
+        let sinst = &p.blocks[sb].insts[si];
+        if sinst.name() != "s_lshl_b32" {
+            return None;
+        }
+        let Fields::Sop { src, .. } = &sinst.fields else {
+            return None;
+        };
+        if src.len() != 2 {
+            return None;
+        }
+        if !matches!(src[1], Operand::Const(140) | Operand::Literal(12)) {
+            return None;
+        }
+        scalar_read(sinst, &src[0])
+    };
+    let (mut v_val, mut p_val) = match (unwrap_lshl12(a_val), unwrap_lshl12(b_val)) {
+        (Some(p_src), None) => (b_val, p_src),
+        (None, Some(p_src)) => (a_val, p_src),
+        _ => return None,
+    };
+    if !val_dominates_pre(v_val) || !val_dominates_pre(p_val) {
+        return None;
+    }
+
+    let unwrap_rfl_cnd_one = |val: Value| -> Option<(Option<Value>, Value, Option<Value>)> {
+        let &(rb, ri) = def_inst.get(&val)?;
+        let rinst = &p.blocks[rb].insts[ri];
+        if rinst.name() != "v_readfirstlane_b32" {
+            return None;
+        }
+        let Fields::Valu(rv) = &rinst.fields else {
+            return None;
+        };
+        let &Operand::Vector { reg, .. } = rv.src.first()? else {
+            return None;
+        };
+        let vv = rinst.read(Reg::V(reg))?;
+        let &(cb, ci) = def_inst.get(&vv)?;
+        let cinst = &p.blocks[cb].insts[ci];
+        if cinst.name() != "v_cndmask_b32" {
+            return None;
+        }
+        let Fields::Valu(cv) = &cinst.fields else {
+            return None;
+        };
+        if cv.src.len() < 3 {
+            return None;
+        }
+        if !matches!(cv.src[1], Operand::Const(129) | Operand::Literal(1)) {
+            return None;
+        }
+        let Operand::Scalar {
+            code: mcode,
+            dwords: mdw,
+        } = cv.src[2]
+        else {
+            return None;
+        };
+        if mcode == NULL {
+            return None;
+        }
+        let m_lo = cinst.read(Reg::S(mcode))?;
+        let m_hi = if mdw == 2 {
+            cinst.read(Reg::S(mcode + 1))
+        } else {
+            None
+        };
+        let raw_scalar = scalar_read(cinst, &cv.src[0]);
+        Some((raw_scalar, m_lo, m_hi))
+    };
+
+    let mut bad_bool_out: Option<Bool> = None;
+    if let (Some((v_raw_opt, vm_lo, vm_hi)), Some((p_raw_opt, pm_lo, pm_hi))) =
+        (unwrap_rfl_cnd_one(v_val), unwrap_rfl_cnd_one(p_val))
+        && vm_lo == pm_lo
+        && vm_hi == pm_hi
+        && let Some(bb) = st
+            .mask_bits(vm_lo, vm_hi)
+            .or_else(|| st.masks.get(&vm_lo).copied())
+        && bb != Bool::FALSE
+        && bb != Bool::TRUE
+    {
+        let support = st.bools.support(bb);
+        let uniform_and_dom = !support.is_empty()
+            && support.iter().all(|a| {
+                matches!(*a, Atom::Uniform(u) if !bad.contains_key(&u)
+                    && def_block_of(u).is_none_or(|b| dominates_in(&st_idom, b, pre_b)))
+            });
+        if uniform_and_dom
+            && let LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+            } = st.exits[alloc_b]
+        {
+            let dummy_b = if !st.bools.meet(&[(bb, true), (when, true)]) {
+                Some(not_taken)
+            } else if !st.bools.meet(&[(bb, true), (when, false)]) {
+                Some(taken)
+            } else {
+                None
+            };
+            if let Some(dummy_b) = dummy_b
+                && p.blocks[dummy_b].preds == [alloc_b]
+                && st_preds[dummy_b] == [alloc_b]
+            {
+                let dummy_only_culled = p.blocks[dummy_b].insts.iter().all(|inst| {
+                    let Fields::Exp { target, src, .. } = &inst.fields else {
+                        return true;
+                    };
+                    if src.iter().all(Option::is_none) {
+                        return true;
+                    }
+                    if *target == 20
+                        && let Some(Operand::Vector { reg, .. }) = src[0]
+                        && src[1..].iter().all(Option::is_none)
+                        && let Some(val) = inst.read(Reg::V(reg))
+                        && let Some(&(kb, ki)) = def_inst.get(&val)
+                    {
+                        let kinst = &p.blocks[kb].insts[ki];
+                        return match (kinst.name(), &kinst.fields) {
+                            ("v_bfrev_b32", Fields::Valu(kv)) => {
+                                matches!(
+                                    kv.src.first(),
+                                    Some(Operand::Const(129) | Operand::Literal(1))
+                                )
+                            }
+                            ("v_mov_b32", Fields::Valu(kv)) => {
+                                matches!(kv.src.first(), Some(Operand::Literal(k)) if *k & (1 << 31) != 0)
+                            }
+                            _ => false,
+                        };
+                    }
+                    false
+                });
+                let mut other_exports_blocked = dummy_only_culled;
+                if other_exports_blocked {
+                    'check_exps: for (eb, blk) in p.blocks.iter().enumerate() {
+                        if eb == dummy_b || st_rpo[eb] == usize::MAX {
+                            continue;
+                        }
+                        for (ei, inst) in blk.insts.iter().enumerate() {
+                            if !matches!(inst.fields, Fields::Exp { .. }) {
+                                continue;
+                            }
+                            let reach = st.reach[eb];
+                            let can_run = match st.guards[eb][ei] {
+                                Some(g) => st.bools.meet(&[(bb, true), (reach, true), (g, true)]),
+                                None => st.bools.meet(&[(bb, true), (reach, true)]),
+                            };
+                            if can_run {
+                                other_exports_blocked = false;
+                                break 'check_exps;
+                            }
+                        }
+                    }
+                }
+                if other_exports_blocked {
+                    bad_bool_out = Some(bb);
+                    if let (Some(vr), Some(pr)) = (v_raw_opt, p_raw_opt)
+                        && val_dominates_pre(vr)
+                        && val_dominates_pre(pr)
+                    {
+                        v_val = vr;
+                        p_val = pr;
+                    }
+                }
+            }
+        }
+    }
+
+    let io_inputs: HashMap<Value, Input> = io.inputs.iter().copied().collect();
+    let entry_regs: HashMap<Value, Reg> = p.inputs.iter().map(|&(r, v)| (v, r)).collect();
+    let writes_mem = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let n = i.name();
+        matches!(
+            i.fields,
+            Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. }
+        ) && (n.contains("store") || n.contains("atomic"))
+    });
+    let mut tg_memo: HashMap<Value, bool> = HashMap::new();
+    let mut tg_visiting: HashSet<Value> = HashSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn bool_tg_uniform(
+        b: Bool,
+        p: &Program,
+        st: &Structured,
+        all: &[bool],
+        st_preds: &[Vec<usize>],
+        def_inst: &HashMap<Value, (usize, usize)>,
+        def_phi: &HashMap<Value, (usize, usize)>,
+        io_inputs: &HashMap<Value, Input>,
+        entry_regs: &HashMap<Value, Reg>,
+        writes_mem: bool,
+        memo: &mut HashMap<Value, bool>,
+        visiting: &mut HashSet<Value>,
+    ) -> bool {
+        st.bools.support(b).into_iter().all(|a| match a {
+            Atom::Uniform(u) => val_tg_uniform(
+                u, p, st, all, st_preds, def_inst, def_phi, io_inputs, entry_regs, writes_mem,
+                memo, visiting,
+            ),
+            _ => false,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn val_tg_uniform(
+        v: Value,
+        p: &Program,
+        st: &Structured,
+        all: &[bool],
+        st_preds: &[Vec<usize>],
+        def_inst: &HashMap<Value, (usize, usize)>,
+        def_phi: &HashMap<Value, (usize, usize)>,
+        io_inputs: &HashMap<Value, Input>,
+        entry_regs: &HashMap<Value, Reg>,
+        writes_mem: bool,
+        memo: &mut HashMap<Value, bool>,
+        visiting: &mut HashSet<Value>,
+    ) -> bool {
+        if let Some(&res) = memo.get(&v) {
+            return res;
+        }
+        if !visiting.insert(v) {
+            return false;
+        }
+        let res = if let Some(&mask_b) = st.masks.get(&v) {
+            bool_tg_uniform(
+                mask_b, p, st, all, st_preds, def_inst, def_phi, io_inputs, entry_regs, writes_mem,
+                memo, visiting,
+            )
+        } else if let Some(&reg) = entry_regs.get(&v) {
+            match reg {
+                Reg::S(_) => !matches!(
+                    io_inputs.get(&v),
+                    Some(Input::MergedWaveInfo | Input::ThreadIdInGroup(_))
+                ),
+                Reg::V(_) => matches!(io_inputs.get(&v), Some(Input::MeshGroup)),
+                Reg::Scc => false,
+            }
+        } else if let Some(&(b, pi)) = def_phi.get(&v) {
+            let phi = &p.blocks[b].phis[pi];
+            let preds_all = all.get(b).copied().unwrap_or(false)
+                && st_preds[b].iter().all(|&q| all.get(q).copied().unwrap_or(false));
+            let mut ancestors = vec![false; p.blocks.len()];
+            let mut stack = st_preds[b].clone();
+            while let Some(u) = stack.pop() {
+                if !ancestors[u] {
+                    ancestors[u] = true;
+                    stack.extend_from_slice(&st_preds[u]);
+                }
+            }
+            preds_all
+                && phi.args.iter().all(|&arg| {
+                    val_tg_uniform(
+                        arg, p, st, all, st_preds, def_inst, def_phi, io_inputs, entry_regs,
+                        writes_mem, memo, visiting,
+                    )
+                })
+                && st.exits.iter().enumerate().all(|(eb, e)| match *e {
+                    LaneExit::Branch { when, .. }
+                        if ancestors[eb]
+                            && st
+                                .bools
+                                .support(when)
+                                .iter()
+                                .all(|a| matches!(a, Atom::Uniform(_))) =>
+                    {
+                        bool_tg_uniform(
+                            when, p, st, all, st_preds, def_inst, def_phi, io_inputs, entry_regs,
+                            writes_mem, memo, visiting,
+                        )
+                    }
+                    _ => true,
+                })
+        } else if let Some(&(b, ii)) = def_inst.get(&v) {
+            let inst = &p.blocks[b].insts[ii];
+            let name = inst.name();
+            let op_uniform = |op: &Operand,
+                              memo: &mut HashMap<Value, bool>,
+                              visiting: &mut HashSet<Value>|
+             -> bool {
+                match *op {
+                    Operand::Const(_) | Operand::Literal(_) => true,
+                    Operand::Scalar { code, dwords } if code != NULL => (0..dwords).all(|k| {
+                        inst.read(Reg::S(code + k)).is_some_and(|rv| {
+                            val_tg_uniform(
+                                rv, p, st, all, st_preds, def_inst, def_phi, io_inputs, entry_regs,
+                                writes_mem, memo, visiting,
+                            )
+                        })
+                    }),
+                    Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
+                        inst.read(Reg::V(reg + k)).is_some_and(|rv| {
+                            val_tg_uniform(
+                                rv, p, st, all, st_preds, def_inst, def_phi, io_inputs, entry_regs,
+                                writes_mem, memo, visiting,
+                            )
+                        })
+                    }),
+                    _ => false,
+                }
+            };
+            match &inst.fields {
+                Fields::Sop { .. } | Fields::Smem { .. }
+                    if st.guards[b][ii].is_none()
+                        && all.get(b).copied().unwrap_or(false)
+                        && !(matches!(inst.fields, Fields::Smem { .. }) && writes_mem)
+                        && !(name.starts_with("s_bcnt")
+                            || name.starts_with("s_ff")
+                            || name.starts_with("s_flbit")
+                            || name.starts_with("s_wqm")
+                            || name.starts_with("s_quadmask")
+                            || name.starts_with("s_getreg")
+                            || name.starts_with("s_memtime")
+                            || name.starts_with("s_memrealtime")
+                            || name == "s_sendmsg") =>
+                {
+                    inst.reads.iter().all(|&(r, rv)| {
+                        !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                            && val_tg_uniform(
+                                rv, p, st, all, st_preds, def_inst, def_phi, io_inputs, entry_regs,
+                                writes_mem, memo, visiting,
+                            )
+                    })
+                }
+                Fields::Buffer {
+                    addr,
+                    rsrc,
+                    soffset,
+                    lds,
+                    tfe,
+                    ..
+                } if !writes_mem
+                    && !*lds
+                    && !*tfe
+                    && (name.starts_with("buffer_load_") || name.starts_with("tbuffer_load_"))
+                    && st.guards[b][ii].is_none()
+                    && all.get(b).copied().unwrap_or(false) =>
+                {
+                    op_uniform(addr, memo, visiting)
+                        && op_uniform(rsrc, memo, visiting)
+                        && op_uniform(soffset, memo, visiting)
+                }
+                Fields::Valu(vu)
+                    if name == "v_readfirstlane_b32"
+                        && st.guards[b][ii].is_none()
+                        && all.get(b).copied().unwrap_or(false) =>
+                {
+                    vu.src.first().is_some_and(|op| op_uniform(op, memo, visiting))
+                }
+                Fields::Valu(vu)
+                    if name == "v_cndmask_b32"
+                        && vu.dpp.is_none()
+                        && vu.sdwa.is_none()
+                        && st.guards[b][ii].is_none()
+                        && all.get(b).copied().unwrap_or(false) =>
+                {
+                    let mask_ok = match vu.src.get(2) {
+                        Some(&Operand::Scalar { code, dwords }) if code != NULL => {
+                            let lo = inst.read(Reg::S(code));
+                            let hi = if dwords == 2 {
+                                inst.read(Reg::S(code + 1))
+                            } else {
+                                None
+                            };
+                            lo.and_then(|l| st.mask_bits(l, hi).or_else(|| st.masks.get(&l).copied()))
+                                .is_some_and(|mb| {
+                                    bool_tg_uniform(
+                                        mb, p, st, all, st_preds, def_inst, def_phi, io_inputs,
+                                        entry_regs, writes_mem, memo, visiting,
+                                    )
+                                })
+                        }
+                        _ => false,
+                    };
+                    vu.src.len() >= 3
+                        && op_uniform(&vu.src[0], memo, visiting)
+                        && op_uniform(&vu.src[1], memo, visiting)
+                        && mask_ok
+                }
+                Fields::Valu(vu)
+                    if vu.dpp.is_none()
+                        && vu.sdwa.is_none()
+                        && st.guards[b][ii].is_none()
+                        && all.get(b).copied().unwrap_or(false)
+                        && matches!(
+                            vu.dst,
+                            Some(
+                                Operand::Vector { dwords: 1, .. }
+                                    | Operand::Scalar { dwords: 1, .. }
+                            )
+                        )
+                        && !(name.starts_with("v_mbcnt")
+                            || name.starts_with("v_permlane")
+                            || name.starts_with("v_movrel")
+                            || name.starts_with("v_swaprel")
+                            || name.starts_with("v_interp")
+                            || name.starts_with("v_fmac")
+                            || name.starts_with("v_mac")
+                            || name.starts_with("v_dot2c")
+                            || name.starts_with("v_dot4c")
+                            || name.contains("_co_ci_")
+                            || name.ends_with("_d16")
+                            || matches!(name, "v_readlane_b32" | "v_writelane_b32")) =>
+                {
+                    !vu.src.is_empty() && vu.src.iter().all(|op| op_uniform(op, memo, visiting))
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        visiting.remove(&v);
+        memo.insert(v, res);
+        res
+    }
+
+    let tg_uniform = val_tg_uniform(
+        v_val,
+        p,
+        st,
+        &all,
+        &st_preds,
+        &def_inst,
+        &def_phi,
+        &io_inputs,
+        &entry_regs,
+        writes_mem,
+        &mut tg_memo,
+        &mut tg_visiting,
+    ) && val_tg_uniform(
+        p_val,
+        p,
+        st,
+        &all,
+        &st_preds,
+        &def_inst,
+        &def_phi,
+        &io_inputs,
+        &entry_regs,
+        writes_mem,
+        &mut tg_memo,
+        &mut tg_visiting,
+    ) && bad_bool_out.is_none_or(|bb| {
+        bool_tg_uniform(
+            bb,
+            p,
+            st,
+            &all,
+            &st_preds,
+            &def_inst,
+            &def_phi,
+            &io_inputs,
+            &entry_regs,
+            writes_mem,
+            &mut tg_memo,
+            &mut tg_visiting,
+        )
+    });
+
+    let broadcast_slot = if tg_uniform {
+        None
+    } else {
+        if (*lds_dwords + 2) * 4 > MESH_LDS_LIMIT {
+            return None;
+        }
+        let slot = *lds_dwords;
+        *lds_dwords += 2;
+        Some(slot)
+    };
+
+    Some(MeshDynamicPlan {
+        pre_b,
+        v_val,
+        p_val,
+        bad_bool: bad_bool_out,
+        broadcast_slot,
+    })
+}
+
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
@@ -571,6 +1394,10 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh: dynamic output-count lowering plan (`LARP_MESH_DYNAMIC_COUNTS`).
+    mesh_dynamic: Option<MeshDynamicPlan>,
+    /// Mesh: runtime clamped `(v_out, p_out)` emitted in `pre_b` for dynamic counts.
+    mesh_counts: Option<(V, V)>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -2917,6 +3744,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let mut mesh_dynamic = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -2926,6 +3754,9 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            if super::switches::mesh_dynamic_counts() {
+                mesh_dynamic = find_mesh_dynamic_plan(p, x.st, x.io, ms, bad, &mut s.lds_dwords);
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -3049,6 +3880,8 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            mesh_dynamic,
+            mesh_counts: None,
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -3792,6 +4625,10 @@ impl<'a> Lower<'a> {
                 if !left {
                     self.lds_meeting();
                 }
+            }
+            if self.mesh_dynamic.as_ref().is_some_and(|d| d.pre_b == b) {
+                self.emit_mesh_dynamic_counts()
+                    .map_err(|w| unsupported(p.blocks[b].offset, w))?;
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
@@ -6547,6 +7384,12 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
+        // Dynamic counts (`LARP_MESH_DYNAMIC_COUNTS`): keep only the 32 KiB
+        // output-size clamp in `entry`; `setMeshOutputCounts` and dynamic
+        // pre-cull `emitIndices` are emitted at the end of `pre_b`.
+        if self.mesh_dynamic.is_some() {
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -6573,6 +7416,107 @@ impl<'a> Lower<'a> {
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
+            self.s.op(
+                self.cur,
+                "emitIndices",
+                Attr::NoUnwind,
+                void,
+                169,
+                &[index, z, z, z],
+            );
+            self.end_guarded(at, &[]);
+        }
+        Ok(())
+    }
+
+    /// Mesh (`LARP_MESH_DYNAMIC_COUNTS`): emits dynamic
+    /// `dx.op.setMeshOutputCounts(v_out, p_out)` at the end of `pre_b` (right
+    /// before the lane-0 `s_cbranch_execz` guard) and pre-culls primitives
+    /// `0..p_out` so unwritten primitives stay degenerate `(0, 0, 0)`.
+    fn emit_mesh_dynamic_counts(&mut self) -> Result<(), Why> {
+        let plan = self.mesh_dynamic.clone().expect("mesh_dynamic");
+        let mesh = self.s.mesh.expect("mesh");
+        let threads = self.s.threads.expect("mesh")[0];
+
+        let v_raw = self.i32_of(plan.v_val)?;
+        let p_raw = self.i32_of(plan.p_val)?;
+
+        let c = self.cur;
+        // RDNA2 `MSG_GS_ALLOC_REQ` packs 11-bit counts in `M0[10:0]` and `M0[22:12]`.
+        let mask_11 = self.s.m.i32(0x7FF);
+        let max_v = self.s.m.i32(mesh.max_vertices);
+        let max_p = self.s.m.i32(mesh.max_primitives);
+        let z = self.s.m.i32(0);
+
+        let v_masked = self.s.m.bin(c, Bin::And, v_raw, mask_11);
+        let p_masked = self.s.m.bin(c, Bin::And, p_raw, mask_11);
+        let v_lt = self.s.m.cmp(c, pred::IULT, v_masked, max_v);
+        let mut v_out = self.s.m.select(c, v_lt, v_masked, max_v);
+        let p_lt = self.s.m.cmp(c, pred::IULT, p_masked, max_p);
+        let mut p_out = self.s.m.select(c, p_lt, p_masked, max_p);
+
+        if let Some(bad_bool) = plan.bad_bool {
+            let bad = self.boolean(bad_bool, c)?;
+            v_out = self.s.m.select(c, bad, z, v_out);
+            p_out = self.s.m.select(c, bad, z, p_out);
+        }
+
+        // Normalize to (0, 0) if either count is 0.
+        let v_nz = self.s.m.cmp(c, pred::NE, v_out, z);
+        let p_nz = self.s.m.cmp(c, pred::NE, p_out, z);
+        let both_nz = self.s.m.bin(c, Bin::And, v_nz, p_nz);
+        v_out = self.s.m.select(c, both_nz, v_out, z);
+        p_out = self.s.m.select(c, both_nz, p_out, z);
+
+        if let Some(slot) = plan.broadcast_slot {
+            let flat = self.mesh_thread();
+            let is_zero = self.s.m.cmp(self.cur, pred::EQ, flat, z);
+            let at = self.begin_guarded(Some(is_zero));
+            let lds = self.s.lds();
+            let s0 = self.s.m.i32(slot);
+            let s1 = self.s.m.i32(slot + 1);
+            let p0 = self.s.m.element(self.cur, lds, s0);
+            let p1 = self.s.m.element(self.cur, lds, s1);
+            self.s.m.store(self.cur, p0, v_out);
+            self.s.m.store(self.cur, p1, p_out);
+            self.end_guarded(at, &[]);
+
+            let mode = self.s.m.i32(1 | 8);
+            let void = self.s.t.void;
+            self.s
+                .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+
+            let lds = self.s.lds();
+            let s0 = self.s.m.i32(slot);
+            let s1 = self.s.m.i32(slot + 1);
+            let p0 = self.s.m.element(self.cur, lds, s0);
+            let p1 = self.s.m.element(self.cur, lds, s1);
+            v_out = self.s.m.load(self.cur, p0);
+            p_out = self.s.m.load(self.cur, p1);
+        }
+
+        let void = self.s.t.void;
+        self.s.op(
+            self.cur,
+            "setMeshOutputCounts",
+            Attr::NoUnwind,
+            void,
+            168,
+            &[v_out, p_out],
+        );
+        self.mesh_counts = Some((v_out, p_out));
+
+        let flat = self.mesh_thread();
+        let passes = mesh.max_primitives.div_ceil(threads.max(1));
+        for pass in 0..passes {
+            let index = if pass == 0 {
+                flat
+            } else {
+                let past = self.s.m.i32(pass * threads);
+                self.s.m.bin(self.cur, Bin::Add, flat, past)
+            };
+            let guard = self.s.m.cmp(self.cur, pred::IULT, index, p_out);
+            let at = self.begin_guarded(Some(guard));
             self.s.op(
                 self.cur,
                 "emitIndices",
@@ -14815,25 +15759,34 @@ impl<'a> Lower<'a> {
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
-            let limit = if let Some(m) = self.s.mesh {
-                if primitive {
-                    m.max_primitives
-                } else {
-                    m.max_vertices
-                }
-            } else {
-                0
-            };
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
-                let lim = self.s.m.i32(limit);
+            let mesh_guard = if let Some((v_out, p_out)) = self.mesh_counts {
+                let lim = if primitive { p_out } else { v_out };
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {
                     Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
                     None => Some(in_bounds),
                 }
             } else {
-                guard
+                let limit = if let Some(m) = self.s.mesh {
+                    if primitive {
+                        m.max_primitives
+                    } else {
+                        m.max_vertices
+                    }
+                } else {
+                    0
+                };
+                let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+                if limit > 0 && threads > limit {
+                    let lim = self.s.m.i32(limit);
+                    let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+                    match guard {
+                        Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                        None => Some(in_bounds),
+                    }
+                } else {
+                    guard
+                }
             };
             self.begin_guarded(mesh_guard)
         } else {
@@ -14901,7 +15854,13 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        let guard = if let Some((_, p_out)) = self.mesh_counts {
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p_out);
+            match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                None => Some(in_bounds),
+            }
+        } else if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -14923,17 +15882,29 @@ impl<'a> Lower<'a> {
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|m| {
-            m.max_vertices
-                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
-        });
+        let written = if let Some((v_out, _)) = self.mesh_counts {
+            let threads = self.s.threads.map_or(u32::MAX, |t| t[0]);
+            if self.s.mesh.is_some_and(|m| m.max_vertices > threads) {
+                let t = self.s.m.i32(threads);
+                let lt = self.s.m.cmp(c, pred::IULT, v_out, t);
+                Some(self.s.m.select(c, lt, v_out, t))
+            } else {
+                Some(v_out)
+            }
+        } else {
+            self.s.mesh.map(|m| {
+                self.s.m.i32(
+                    m.max_vertices
+                        .min(self.s.threads.map_or(u32::MAX, |t| t[0])),
+                )
+            })
+        };
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {
-                let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
