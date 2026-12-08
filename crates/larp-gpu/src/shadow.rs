@@ -1888,6 +1888,13 @@ impl Shadow {
         self.owned
     }
 
+    /// Whether this copy backs an in-class buffer object whose CPU write lock is currently open.
+    pub(crate) fn has_open_write_lock(&self) -> bool {
+        self.uploaded
+            .as_ref()
+            .is_some_and(|o| o.in_class() && o.lock_open())
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the
@@ -1898,8 +1905,23 @@ impl Shadow {
     /// an open lock is asked here, or follows an ask in the same list made
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
+        self.owned_use_inner(list, address, asked, ask, true)
+    }
+
+    fn owned_use_inner(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        asked: u64,
+        ask: crate::askwhy::Ask,
+        record_copy_dep: bool,
+    ) -> bool {
         let len = asked.min(self.start + self.len - address);
-        let first = list.hold_copy(self);
+        let first = if record_copy_dep {
+            list.hold_copy_range(self, self.offset(address), len)
+        } else {
+            list.hold_copy_lifetime(self)
+        };
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -1927,6 +1949,28 @@ impl Shadow {
         #[cfg(not(feature = "diagnostics"))]
         let _ = (address, len);
         first
+    }
+
+    /// Heap-pass refresh helper: keeps lifetime holds on bound heaps without
+    /// adding the bounding sweep span to direct `copy_ranges`, and avoids
+    /// attaching `only_held` copies to an unrelated list when flushing an
+    /// unbound heap.
+    pub(crate) fn refresh_for_heap(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        len: u64,
+        ask: crate::askwhy::Ask,
+        bound: bool,
+    ) {
+        if self.owned {
+            if bound {
+                self.owned_use_inner(list, address, len, ask, false);
+            }
+            return;
+        }
+        let len = len.min(self.start + self.len - address);
+        list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
     /// Brings exactly `len` bytes at `address` up to date when `list` is
@@ -2249,10 +2293,13 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         // The fed heap: what shaders write stays in its card buffer, and
-        // nothing comes back (the title's CPU reads none of it). The list
-        // holds it, as any copy it uses.
+        // nothing comes back (the title's CPU reads none of it). Keep ranged
+        // copy tracking here because `fed` mixes CPU-uploaded ranges with
+        // GPU-written frame heaps 4/5 (`heapfeed::cards_own`); a whole-buffer
+        // wait would stall submissions behind unrelated uploads.
         if self.fed {
-            list.hold_copy(self);
+            let len = len.min(self.left(address));
+            list.hold_copy_range(self, self.offset(address), len);
             return;
         }
         let len = len.min(self.left(address));
@@ -2261,16 +2308,18 @@ impl Shadow {
         // lookup); what these shaders write stays in this copy.
         if let Some(object) = &self.uploaded {
             object.leave(crate::bufobj::Leave::ShaderWrites);
-            list.hold_copy(self);
+            list.hold_copy_range(self, self.offset(address), len);
             return;
         }
         // Memory the GPU owns: what shaders write stays in the copy; of a
-        // readback object it is copied back behind the submission.
+        // readback object it is copied back behind the submission. Pieces
+        // keep ranged copy tracking because each geometry chunk lives in an
+        // independent byte span of the shared buffer.
         if self.owned {
             if self.pieces {
                 crate::pieces::gpu_written(address, len);
             }
-            list.hold_copy(self);
+            list.hold_copy_range(self, self.offset(address), len);
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
             }
@@ -3855,9 +3904,9 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
 
-pub(crate) fn trim_uploads(finished: u64, now: u64) {
+pub(crate) fn trim_uploads(finished: u64, copy_done: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
-        Ok(mut sends) => sends.staging.trim(finished, now),
+        Ok(mut sends) => sends.staging.trim(finished, copy_done, now),
         Err(_) => return,
     };
     if !released.is_empty() {
@@ -4029,19 +4078,37 @@ pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
 }
 
-/// The uploads waiting, in the order they were made, taken by submission
-/// `number`: the caller copies each ahead of the submission's lists and
-/// retires the upload buffers of their own once they are on the queue. The
-/// arenas they were cut from are used again once that submission has
-/// finished.
-pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
+/// The uploads waiting, in the order they were made. Callers must subsequently
+/// retire each arena cut via [`finish_owned_copy_sends`] (with the copy-queue
+/// fence) or [`finish_owned_graphics_sends`] (with the submission number).
+pub(crate) fn owned_sends() -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
-    for send in &sends {
+    std::mem::take(&mut s.sends)
+}
+
+/// Marks staging arena cuts from non-readback uploads as taken by main
+/// copy-queue fence `copy_fence`.
+pub(crate) fn finish_owned_copy_sends<'a>(
+    sends: impl IntoIterator<Item = &'a OwnedSend>,
+    copy_fence: u64,
+) {
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    for send in sends {
+        s.staging.taken_copy(send.arena, copy_fence);
+    }
+}
+
+/// Marks staging arena cuts from readback uploads as taken by graphics-queue
+/// submission `number`.
+pub(crate) fn finish_owned_graphics_sends<'a>(
+    sends: impl IntoIterator<Item = &'a OwnedSend>,
+    number: u64,
+) {
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    for send in sends {
         s.staging.taken(send.arena, number);
     }
-    sends
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
