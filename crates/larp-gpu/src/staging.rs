@@ -60,19 +60,33 @@ struct Arena {
 struct Usage {
     /// Pieces cut and not yet taken by a submission.
     waiting: u32,
-    /// The highest submission that took a piece of it: it is used again
-    /// once that one has finished and nothing waits in it.
+    /// The highest submission that took a piece of it (graphics queue sends):
+    /// it is used again once that one has finished and nothing waits in it.
     sent_in: u64,
+    /// The highest main copy-queue fence that took a piece of it: it is used
+    /// again once that copy fence has completed and nothing waits in it.
+    copy_fence: u64,
     idle_since: Option<u64>,
 }
 
 impl Usage {
-    fn reusable(&self, finished: u64) -> bool {
-        self.waiting == 0 && self.sent_in <= finished
+    fn take_submission(&mut self, number: u64) {
+        self.waiting = self.waiting.saturating_sub(1);
+        self.sent_in = self.sent_in.max(number);
     }
 
-    fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+    fn take_copy(&mut self, copy_fence: u64) {
+        self.waiting = self.waiting.saturating_sub(1);
+        self.copy_fence = self.copy_fence.max(copy_fence);
+    }
+
+    fn reusable(&self, finished: u64, copy_done: u64) -> bool {
+        self.waiting == 0 && self.sent_in <= finished && self.copy_fence <= copy_done
+    }
+
+    fn expired(&mut self, finished: u64, copy_done: u64, now: u64) -> bool {
+        self.reusable(finished, copy_done)
+            && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
     }
 }
 
@@ -113,10 +127,11 @@ impl Staging {
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
+            let copy_done = crate::host::copy_completed_main();
             let free = self
                 .arenas
                 .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished, copy_done)));
             let Some(i) = free else {
                 return Err(want(false));
             };
@@ -190,23 +205,32 @@ impl Staging {
     }
 
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
-    /// submission `number`: the arena is used again once that one has
-    /// finished. Nothing for a buffer of its own.
+    /// submission `number` (graphics queue): the arena is used again once that
+    /// one has finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
         if let Some(i) = arena {
-            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
-            usage.sent_in = usage.sent_in.max(number);
+            self.arenas[i].as_mut().unwrap().usage.take_submission(number);
+        }
+    }
+
+    /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by a copy-queue
+    /// batch signalled at `copy_fence`: the arena is used again once the copy
+    /// queue completes `copy_fence`. Nothing for a buffer of its own.
+    pub(crate) fn taken_copy(&mut self, arena: Option<usize>, copy_fence: u64) {
+        if let Some(i) = arena {
+            self.arenas[i].as_mut().unwrap().usage.take_copy(copy_fence);
         }
     }
 
     /// Takes spare arenas no upload has used for a while. Keep the current
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
-    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+    pub(crate) fn trim(&mut self, finished: u64, copy_done: u64, now: u64) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) != self.current
+                && slot.as_mut().is_some_and(|a| a.usage.expired(finished, copy_done, now))
+            {
                 released.push(slot.take().unwrap().buffer);
             }
         }
@@ -252,17 +276,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_spare_waits_for_every_piece_and_its_last_submission() {
-        let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
-        assert!(!usage.expired(12, 0));
-        assert!(!usage.expired(12, IDLE_MS));
-        usage.waiting = 0;
-        usage.sent_in = 14;
-        assert!(!usage.expired(13, 2 * IDLE_MS));
+    fn a_spare_waits_for_every_piece_and_its_last_submission_and_copy_fence() {
+        let mut usage = Usage { waiting: 1, sent_in: 12, copy_fence: 5, idle_since: None };
+        assert!(!usage.expired(12, 5, 0));
+        assert!(!usage.expired(12, 5, IDLE_MS));
+
+        // Exercise two more cuts via `take_submission` / `take_copy` and verify
+        // both decrement `waiting` while preserving the highest fences.
+        usage.waiting = 2;
+        usage.take_copy(10);
+        assert_eq!(usage.waiting, 1);
+        assert_eq!(usage.copy_fence, 10);
+        assert!(!usage.reusable(14, 100));
+
+        usage.take_copy(6);
+        assert_eq!(usage.waiting, 0);
+        assert_eq!(usage.copy_fence, 10);
+
+        usage.waiting = 1;
+        usage.take_submission(14);
+        assert_eq!(usage.waiting, 0);
+        assert_eq!(usage.sent_in, 14);
+
+        // Submission finished, copy fence 9 < 10: must not be reusable or expired.
+        assert!(!usage.reusable(14, 9));
+        assert!(!usage.expired(14, 9, 2 * IDLE_MS));
+        // Copy fence done, submission 13 < 14: must not be reusable or expired.
+        assert!(!usage.reusable(13, 10));
+        assert!(!usage.expired(13, 10, 2 * IDLE_MS));
         let idle_since = 3 * IDLE_MS;
-        assert!(!usage.expired(14, idle_since));
-        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
-        assert!(usage.expired(14, idle_since + IDLE_MS));
+        assert!(!usage.expired(14, 10, idle_since));
+        assert!(!usage.expired(14, 10, idle_since + IDLE_MS - 1));
+        assert!(usage.expired(14, 10, idle_since + IDLE_MS));
     }
 
     #[test]
@@ -279,11 +324,11 @@ mod tests {
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
-        assert!(staging.trim(7, IDLE_MS).is_empty());
+        assert!(staging.trim(7, 0, IDLE_MS).is_empty());
         staging.taken(first.arena, 8);
-        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
-        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
-        let released = staging.trim(8, IDLE_MS * 4);
+        assert!(staging.trim(7, 0, IDLE_MS * 2).is_empty());
+        assert!(staging.trim(8, 0, IDLE_MS * 3).is_empty());
+        let released = staging.trim(8, 0, IDLE_MS * 4);
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.arenas[0].is_none());
         staging.taken(active.arena, 9);
