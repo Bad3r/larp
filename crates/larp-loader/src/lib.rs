@@ -43,6 +43,7 @@ mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 pub mod vehicle_notch;
+pub mod vi_patch;
 mod windows;
 pub mod zen2_patch;
 
