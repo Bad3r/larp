@@ -4506,6 +4506,19 @@ pub fn host_float_bits() -> u32 {
     resolve_host_float_bits(bits, host_nvidia())
 }
 
+/// Effective float fast-path bitmask for lowering: combines upstream
+/// NVIDIA-gated `LARP_HOST_FLOAT` (`host_float_bits`) with the fork's
+/// `LARP_NV_FAST_FLOAT` (`switches::fast_float`). Inside unit tests that
+/// explicitly install `TEST_HOST_FLOAT_BITS`, honor only the test override
+/// so upstream's bitmask-isolation tests remain exact.
+fn effective_float_bits() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
+        return bits & 0b111;
+    }
+    host_float_bits() | super::switches::fast_float()
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
@@ -6808,8 +6821,16 @@ impl<'a> Lower<'a> {
         }
         let at = self.begin_guarded(Some(missing));
         let fc = self.cur;
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(fc, Bin::URem, page, places);
+        let place = if super::switches::memory_fast_fault() {
+            // A power-of-two mask instead of the 13-op URem(page, 4095).
+            const FAST_MASK: u32 = (MEMORY_FAULTS >> 1) - 1;
+            const { assert!((FAST_MASK + 1).is_power_of_two() && FAST_MASK + 1 < MEMORY_FAULTS) };
+            let mask = k(self, FAST_MASK);
+            self.s.m.bin(fc, Bin::And, page, mask)
+        } else {
+            let places = k(self, MEMORY_FAULTS - 1);
+            self.s.m.bin(fc, Bin::URem, page, places)
+        };
         let one = k(self, 1);
         let place = self.s.m.bin(fc, Bin::Add, place, one);
         let k2 = k(self, 2);
@@ -7402,7 +7423,7 @@ impl<'a> Lower<'a> {
                 .float_k(x)
                 .is_some_and(|k| k.is_normal() || k.is_infinite() || k.is_nan())
         };
-        if host_float_bits() & 1 != 0
+        if effective_float_bits() & 1 != 0
             || a == b
             || nonzero_const(a)
             || nonzero_const(b)
@@ -7690,7 +7711,7 @@ impl<'a> Lower<'a> {
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
         // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
-        if host_float_bits() & 4 != 0 {
+        if effective_float_bits() & 4 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
@@ -7729,6 +7750,11 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
+        if effective_float_bits() & super::switches::fast_float::FRACT != 0
+            && below_one == f32::from_bits(0x3F7F_FFFF)
+        {
+            return r;
+        }
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
@@ -7814,7 +7840,7 @@ impl<'a> Lower<'a> {
         // NVIDIA host float fast-path (default ON on NVIDIA): with one never-zero
         // factor, only the other one's compare is left. Finite factors are not enough
         // to drop a compare: `-3 * 0` is -0 where the legacy product is +0.
-        if host_float_bits() & 2 != 0 {
+        if effective_float_bits() & 2 != 0 {
             let asked = if nonzero_a {
                 Some(b)
             } else if nonzero_b {
