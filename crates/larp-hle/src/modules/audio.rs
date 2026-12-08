@@ -2689,8 +2689,15 @@ mod tests {
             "expected block to stay deferred until final Holding guard drops"
         );
         drop(guard2);
-        // Drained only when the outermost Holding drops (assuming no other test holds concurrently).
-        assert!(!lock(&FREED).iter().any(|&(addr, _, _)| addr == ptr as usize));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while lock(&FREED).iter().any(|&(addr, _, _)| addr == ptr as usize) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "freed block remained in FREED after all Holding guards dropped (HOLDING={})",
+                HOLDING.load(Ordering::SeqCst)
+            );
+            std::thread::yield_now();
+        }
     }
 }
 
