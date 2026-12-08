@@ -97,6 +97,7 @@ pub mod object;
 pub mod overlay;
 mod output_mode;
 pub mod pipeline;
+mod postfx;
 mod primitive;
 pub mod query;
 pub mod queue;
