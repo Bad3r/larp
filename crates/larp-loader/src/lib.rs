@@ -44,7 +44,9 @@ mod tls;
 mod tls_watch;
 pub mod vehicle_notch;
 mod windows;
+pub mod zen2_patch;
 
+pub use console_insn::stats as console_insn_stats;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
