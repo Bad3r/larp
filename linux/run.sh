@@ -11,6 +11,14 @@ REPO_ROOT="$(larp_repo_root)"
 # (see FROM_STEAM below).
 CALLER_MESA_DIR="${MESA_SHADER_CACHE_DIR-}"
 CALLER_MESA_MAX="${MESA_SHADER_CACHE_MAX_SIZE-}"
+# Every setting comes from the config file: the launcher sets no values of its own, and the
+# title's options are left to the layer's menu.
+LARP_CONFIG_FILE="$(larp_config_path)"
+if [[ ! -f "$LARP_CONFIG_FILE" ]]; then
+  printf 'error: no config file at %s.\n' "$LARP_CONFIG_FILE" >&2
+  printf 'Copy %s there and edit it, or set LARP_LINUX_CONFIG.\n' "$SCRIPT_DIR/config.example.env" >&2
+  exit 1
+fi
 larp_load_config "$REPO_ROOT"
 
 DRY_RUN=0
@@ -256,19 +264,7 @@ elif ! larp_has_native_d3dcompiler; then
 fi
 
 GPU_VENDOR="$(larp_detect_gpu)"
-CPUS="$(nproc 2>/dev/null || echo 8)"
-PRELOAD_DEFAULT="$(( (CPUS * 3) / 4 ))"
-[[ "$PRELOAD_DEFAULT" -lt 4 ]] && PRELOAD_DEFAULT=4
-[[ "$PRELOAD_DEFAULT" -gt 18 ]] && PRELOAD_DEFAULT=18
-
-DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
-[[ "$DSTORAGE_DEFAULT" -lt 4 ]] && DSTORAGE_DEFAULT=4
-[[ "$DSTORAGE_DEFAULT" -gt 16 ]] && DSTORAGE_DEFAULT=16
-
-export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
-export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0}"
-export DISABLE_LSFGVK="${DISABLE_LSFGVK:-1}"
 
 # Steam exports its own WINEDLLOVERRIDES (e.g. dxgi=n) into a non-Steam shortcut. Proton
 # appends its own entries, and Wine takes the last entry for a DLL, but Proton reads an
@@ -329,7 +325,6 @@ if [[ "$FROM_STEAM" -eq 1 && "${LARP_KEEP_STEAM_MESA_CACHE:-0}" != "1" ]]; then
   fi
 fi
 export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$LOCAL_CACHE_DIR/mesa}"
-export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
 
 # Map short aliases (matching larp-linux) when LARP_* counterparts are unset.
 map_short_alias() {
@@ -366,12 +361,6 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
   export LARP_SHADER_REPLACE
   LARP_SHADER_REPLACE="$(larp_to_wine_path "$SHADER_REPLACE_DIR")"
 fi
-
-export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
-export LARP_PRELOAD_THREADS="${LARP_PRELOAD_THREADS:-$PRELOAD_DEFAULT}"
-export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
-export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
-export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 
 extra_pv_paths=()
 larp_prepare_wine_path_var() {
@@ -470,30 +459,17 @@ larp_use_custom_vkd3d() {
 
 case "$GPU_VENDOR" in
   nvidia)
-    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache,no_descriptor_heap}"
     # A vkd3d-proton of your own only when LARP_VKD3D_PROTON_DIR names it: the shipped one is AMD's.
     if [[ -n "${LARP_VKD3D_PROTON_DIR:-}" ]] && ! larp_use_custom_vkd3d; then
       printf 'error: LARP_VKD3D_PROTON_DIR=%s has no d3d12.dll and d3d12core.dll.\n' "$LARP_VKD3D_PROTON_DIR" >&2
       exit 1
     fi
-    export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
-    export VKD3D_FILTER_DEVICE_NAME="${VKD3D_FILTER_DEVICE_NAME:-NVIDIA}"
-    export DXVK_FILTER_DEVICE_NAME="${DXVK_FILTER_DEVICE_NAME:-NVIDIA}"
-    export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
-    export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
     export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$LOCAL_CACHE_DIR/gl-shader-cache}"
 
     if [[ -e "$LOCAL_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LOCAL_DLSS_DIR")}"
-      export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
-      # An empty value (set, but blank) leaves the scale and frame generation to the layer's menu:
-      # larp fixes a setting only when its variable parses, and a fixed one is locked in the menu.
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE-balanced}"
-      export LARP_REFLEX="${LARP_REFLEX:-boost}"
       dlss_symlinks+=("$LOCAL_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LOCAL_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION-2x}"
-        export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR-dlss}"
         dlss_symlinks+=("$LOCAL_DLSS_DIR/nvngx_dlssg.dll")
       fi
       if [[ -e "$LOCAL_DLSS_DIR/nvngx_dlssd.dll" ]]; then
@@ -502,10 +478,6 @@ case "$GPU_VENDOR" in
     fi
     ;;
   amd)
-    export AMD_VULKAN_ICD="${AMD_VULKAN_ICD:-RADV}"
-    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache,no_descriptor_heap}"
-    export VKD3D_FORCE_WAVE32="${VKD3D_FORCE_WAVE32:-1}"
-
     if ! larp_use_custom_vkd3d; then
       VKD3D_PROTON_WARNING="warning: no patched vkd3d-proton in $LOCAL_VKD3D_CUSTOM_DIR. On an AMD GPU, Proton's own build leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Build vkd3d-proton with the patches in patches/ and put its d3d12.dll and d3d12core.dll there (see docs/linux/gpu.md)."
       printf '%s\n' "$VKD3D_PROTON_WARNING" >&2
@@ -519,14 +491,6 @@ case "$GPU_VENDOR" in
         fi
       done
     fi
-
-    if [[ -n "${LARP_FSR_PATH:-}" ]]; then
-      export LARP_UPSCALER="${LARP_UPSCALER:-fsr}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE-balanced}"
-    fi
-    ;;
-  *)
-    export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
     ;;
 esac
 
@@ -882,12 +846,12 @@ if [[ "$PRINT_ENV" -eq 1 ]]; then
 GPU vendor:                   $GPU_VENDOR
 NETNS_MODE:                   $NETNS_MODE
 SDL_JOYSTICK_DISABLE_UDEV:    ${SDL_JOYSTICK_DISABLE_UDEV:-}
-GLIBC_TUNABLES:               $GLIBC_TUNABLES
-DISABLE_LSFGVK:               $DISABLE_LSFGVK
+GLIBC_TUNABLES:               ${GLIBC_TUNABLES-}
+DISABLE_LSFGVK:               ${DISABLE_LSFGVK-}
 VKD3D_CONFIG:                 ${VKD3D_CONFIG:-}
 VKD3D_FORCE_WAVE32:           ${VKD3D_FORCE_WAVE32:-}
 MESA_SHADER_CACHE_DIR:        $MESA_SHADER_CACHE_DIR
-MESA_SHADER_CACHE_MAX_SIZE:   $MESA_SHADER_CACHE_MAX_SIZE
+MESA_SHADER_CACHE_MAX_SIZE:   ${MESA_SHADER_CACHE_MAX_SIZE-}
 WINEDLLOVERRIDES:             ${WINEDLLOVERRIDES:-}
 PROTONPATH:                   $PROTONPATH
 WINEPREFIX:                   $WINEPREFIX
@@ -913,8 +877,9 @@ LARP_DUALSENSE_ICONS:         ${LARP_DUALSENSE_ICONS:-auto}
 LARP_DUALSENSE_ICONS_PATH:    ${LARP_DUALSENSE_ICONS_PATH:-}
 LARP_SDL_PATH:                ${LARP_SDL_PATH:-}
 LARP_PHONE_PHOTO_BACK:        ${LARP_PHONE_PHOTO_BACK:-}
-LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
-LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
+LARP_FRAME_RATE:              ${LARP_FRAME_RATE-}
+LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS-}
+LARP_DSTORAGE_WORKERS:        ${LARP_DSTORAGE_WORKERS-}
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LOG_WIN:                      $LOG_WIN
@@ -953,7 +918,7 @@ fi
   printf '[launcher] vkd3d-proton=%s vkd3d_force_wave32=%s\n' "$VKD3D_PROTON_USED" "$WAVE32_SHOWN"
   if [[ -n "$VKD3D_PROTON_WARNING" ]]; then printf '[launcher] %s\n' "$VKD3D_PROTON_WARNING"; fi
   printf '[launcher] vkd3d_config=%s winedlloverrides=%s glibc_tunables=%s disable_lsfgvk=%s\n' \
-    "${VKD3D_CONFIG:-unset}" "${WINEDLLOVERRIDES:-unset}" "$GLIBC_TUNABLES" "$DISABLE_LSFGVK"
+    "${VKD3D_CONFIG:-unset}" "${WINEDLLOVERRIDES:-unset}" "${GLIBC_TUNABLES:-unset}" "${DISABLE_LSFGVK:-unset}"
   printf '[launcher] larp_exe=%s build=%s\n' "$LARP_EXE" "$EXE_BUILD"
   if [[ -n "$STALE_WARNING" ]]; then printf '[launcher] %s\n' "$STALE_WARNING"; fi
   printf '[launcher] game_exe=%s\n' "$GAME_EXE"
