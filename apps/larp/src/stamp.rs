@@ -2,8 +2,8 @@
 //!
 //! `build.rs` records the commit that was checked out, with `-dirty` after
 //! it when the source differed from that commit, or `unknown` when it was
-//! not built in a git checkout. `run` prints it first, so that a log says
-//! which build made it, and `--version` shows it.
+//! not built in a git checkout. `run` prints the short stamp, and
+//! `--version` shows it alongside the package version.
 //!
 //! The stamp is also in the file as one string, `larp-build-stamp:` then
 //! the stamp then `;`. `linux/run.sh` reads it from there, without
@@ -30,10 +30,10 @@ pub static LARP_BUILD_STAMP: [u8; MARKED.len()] = bytes(MARKED);
 
 /// The stamp, its commit cut to the seven digits git shows: `14f14a4`,
 /// `14f14a4-dirty` or `unknown`.
-pub const SHORT: &str = env!("LARP_BUILD");
+pub const SHORT: &str = env!("LARP_BUILD_STAMP_SHORT");
 
 /// `--version`: the package's version and the stamp.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("LARP_BUILD"), ")");
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("LARP_BUILD_STAMP_SHORT"), ")");
 
 #[cfg(test)]
 mod tests {
