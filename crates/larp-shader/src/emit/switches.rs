@@ -117,9 +117,8 @@ pub fn mesh_dynamic_counts() -> bool {
     *ON.get_or_init(|| env_bool("LARP_MESH_DYNAMIC_COUNTS", true))
 }
 
-/// Enable CFG trampoline threading, single-pred block fusion, and >256-block
-/// cheap-reuse live-range capping in `bitcode::opt` (`LARP_OPT_CFG_MERGE`,
-/// default ON).
+/// Enable CFG clean-up independently of FOLD and cap cheap reuse in
+/// shaders with more than 256 blocks (`LARP_OPT_CFG_MERGE`, default on).
 pub fn opt_cfg_merge() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| env_bool("LARP_OPT_CFG_MERGE", true))
