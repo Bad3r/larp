@@ -34,8 +34,8 @@
 //! It also records what the program is built from (`src/stamp.rs`), in
 //! `LARP_BUILD_STAMP`: the commit checked out, followed by `-dirty` when
 //! the source differs from that commit, or `unknown` outside a git
-//! checkout. `LARP_BUILD` is the same with the commit cut short. Source here is what [`SOURCE`] names, so an edited README
-//! does not make a build dirty; `linux/run.sh` applies the same rule
+//! checkout. `LARP_BUILD_STAMP_SHORT` is the same with the commit cut short.
+//! Source here is what [`SOURCE`] names, so an edited README does not make a build dirty; `linux/run.sh` applies the same rule
 //! to the checkout when it compares the two. For the stamp to follow the
 //! source, the script also runs again when any of that source changes and
 //! when the checkout moves to another commit.
@@ -150,7 +150,7 @@ fn stamp() {
         Some((commit, state)) => format!("{}{state}", &commit[..7]),
         None => stamp.clone(),
     };
-    println!("cargo:rustc-env=LARP_BUILD={short}");
+    println!("cargo:rustc-env=LARP_BUILD_STAMP_SHORT={short}");
     println!("cargo:rustc-env=LARP_BUILD_STAMP={stamp}");
 }
 
