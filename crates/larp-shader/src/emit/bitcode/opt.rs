@@ -66,10 +66,9 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
-/// Exact CFG clean-up (empty trampoline threading, single-predecessor block
-/// fusion) and shallow cross-block [`REUSE`] cap for cheap 1-cycle ops in
-/// large shaders (`> 256` blocks). Controlled by `LARP_OPT_CFG_MERGE` (default
-/// ON, opt-out `=0`) or bit `128` of `LARP_SHADER_OPT`.
+/// Enables CFG clean-up independently of [`FOLD`] and caps the live range
+/// of cheap cross-block [`REUSE`] in shaders with more than 256 blocks.
+/// Set by `LARP_OPT_CFG_MERGE` (default on) or bit 128 of `LARP_SHADER_OPT`.
 pub const CFG_MERGE: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE;
