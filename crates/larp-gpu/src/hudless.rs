@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -37,11 +37,17 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+/// Rest state of our HUD-less copies (`0x40`, compute/non-pixel shader read),
+/// matching `slfg::INPUT_STATE`, NGX DLSS-G, and `fsrfg`'s `STATE_COMPUTE_READ`.
+pub(crate) const HUDLESS_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+/// Number of textures in the HUD-less copy ring (sized for deep MFG / Streamline queues).
+const RING_SIZE: usize = 12;
+
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
-/// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
-/// detection ever misbehaves on a machine: frame generation then works
-/// exactly as it did before this capture existed).
+/// frame generation is on (`crate::dlssfg` or `crate::slfg`), and the capture
+/// has not been switched off with `LARP_FG_HUDLESS=0` (the escape hatch if
+/// the composite detection ever misbehaves on a machine).
 #[inline]
 pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
@@ -55,7 +61,9 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    !OFF.load(Ordering::Relaxed)
+        && (crate::dlssfg::generated_each() != 0
+            || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -102,7 +110,7 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    slots: [Slot<ID3D12Resource>; 4],
+    slots: [Slot<ID3D12Resource>; RING_SIZE],
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -195,9 +203,21 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
-    // ours is a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    // ours transitions from HUDLESS_REST to COPY_DEST and back; same size,
+    // one level, formats of one family.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &copy,
+            HUDLESS_REST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        list.list.CopyResource(&copy, texture);
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &copy,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            HUDLESS_REST,
+        )]);
+    }
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
     // The host copy and slot busy token outlive the title's release of its
@@ -226,20 +246,21 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
 }
 
 fn pick_free_slot<R: Clone>(
-    slots: &[Slot<R>; 4],
+    slots: &[Slot<R>],
     pending: &[CopiedEntry<R>],
     submitted: &[CopiedEntry<R>],
     id: u64,
 ) -> Option<(R, Arc<()>)> {
     // A slot is busy while any external guard (`HostList::hold`, `HUD_PENDING`,
-    // `HUD_SUBMITTED`, or `dlssfg::Presenting::retiring` via `HudlessCopy`) is
-    // alive, or while a pending/submitted entry names its resource.
+    // `HUD_SUBMITTED`, or `dlssfg::Presenting::retiring` / `slfg::State::kept`
+    // via `HudlessCopy`) is alive, or while a pending/submitted entry names its
+    // resource.
     let busy = |slot: &Slot<R>| {
         Arc::strong_count(&slot.busy) > 1
             || pending.iter().chain(submitted.iter()).any(|c| c.raw == slot.raw)
     };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
+    for i in 0..slots.len() {
+        let pick = (id as usize + i) % slots.len();
         if !busy(&slots[pick]) {
             return Some((slots[pick].resource.clone(), slots[pick].busy.clone()));
         }
@@ -302,14 +323,14 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<(ID3D12Resource, 
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let slots = (0..4)
+        let slots = (0..RING_SIZE)
             .map(|_| {
-                let resource = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let resource = crate::dlssfg::texture(&ours, HUDLESS_REST)?;
                 let raw = resource.as_raw() as usize;
                 Some(Slot { resource, raw, busy: Arc::new(()) })
             })
             .collect::<Option<Vec<_>>>()?;
-        let slots: [Slot<ID3D12Resource>; 4] = slots.try_into().ok()?;
+        let slots: [Slot<ID3D12Resource>; RING_SIZE] = slots.try_into().ok()?;
         *slot = Some(HudlessTextures { size, format: format.0, slots });
     }
     let slots = &slot.as_ref()?.slots;
@@ -629,5 +650,18 @@ mod tests {
             assert_eq!(slot_active[idx].load(Ordering::Acquire), 0);
             assert_eq!(Arc::strong_count(&p.slots[idx].busy), 1);
         }
+    }
+
+    #[test]
+    fn ring_size_twelve_serves_deep_mfg_queue_with_ten_busy_slots() {
+        let slots: [Slot<usize>; RING_SIZE] = std::array::from_fn(|i| Slot {
+            resource: (i + 1) * 100,
+            raw: (i + 1) * 100,
+            busy: Arc::new(()),
+        });
+        let held: Vec<Arc<()>> = slots[..10].iter().map(|s| s.busy.clone()).collect();
+        let (picked, _guard) = pick_free_slot(&slots, &[], &[], 0).expect("free slot beyond 10 busy slots");
+        assert_eq!(picked, 1100);
+        drop(held);
     }
 }
