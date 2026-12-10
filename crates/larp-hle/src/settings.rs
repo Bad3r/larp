@@ -420,7 +420,11 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
+        Target::ColorTemperature => "a number from -1 to 1".to_owned(),
+        Target::ColorTint => "a number from -0.5 to 0.5".to_owned(),
+        Target::ColorContrast => "a number from 0.5 to 1.5".to_owned(),
+        Target::ColorSaturation => "a number from 0 to 2".to_owned(),
+        Target::ColorPreset | Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -1904,6 +1908,10 @@ mod tests {
                     Target::Field { .. }
                         | Target::Sharpening
                         | Target::Exposure
+                        | Target::ColorTemperature
+                        | Target::ColorTint
+                        | Target::ColorContrast
+                        | Target::ColorSaturation
                         | Target::SpeakerGain
                 );
                 if named {
@@ -1949,6 +1957,28 @@ mod tests {
             own_env(by_key("language"), "auto"),
             Some(("auto".to_owned(), -1.0))
         );
+
+        let preset = by_key("color_preset");
+        assert_eq!(env_values(preset), "off, neutral, crisp natural, cool, vivid");
+        assert_eq!(own_env(preset, " Crisp Natural "), Some(("Crisp Natural".to_owned(), 2.0)));
+        assert_eq!(own_env(preset, "2"), None);
+
+        for (key, warning, bounds, outside) in [
+            ("color_temperature", "a number from -1 to 1", [-1.0, 1.0], [-1.01, 1.01]),
+            ("color_tint", "a number from -0.5 to 0.5", [-0.5, 0.5], [-0.51, 0.51]),
+            ("color_contrast", "a number from 0.5 to 1.5", [0.5, 1.5], [0.49, 1.51]),
+            ("color_saturation", "a number from 0 to 2", [0.0, 2.0], [-0.01, 2.01]),
+        ] {
+            let def = by_key(key);
+            assert_eq!(env_values(def), warning, "{key}");
+            for bound in bounds {
+                let input = bound.to_string();
+                assert_eq!(own_env(def, &input), Some((input, bound)), "{key}");
+            }
+            for value in outside {
+                assert_eq!(own_env(def, &value.to_string()), None, "{key}: {value}");
+            }
+        }
 
         let gain = by_key("speaker_gain");
         assert_eq!(env_values(gain), "a finite number in dB");
