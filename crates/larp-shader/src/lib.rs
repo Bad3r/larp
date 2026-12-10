@@ -74,6 +74,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
+        include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
@@ -81,6 +82,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
+        include_str!("emit/switches.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
@@ -129,8 +131,15 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_BVH_SAME_PAGE",
+    "LARP_BVH_VEC16",
+    "LARP_F16_NATIVE",
     "LARP_LOOP_REPORT",
+    "LARP_MEMORY_FAST_FAULT",
+    "LARP_MESH_DYNAMIC_COUNTS",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_NV_FAST_FLOAT",
+    "LARP_OPT_CFG_MERGE",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
