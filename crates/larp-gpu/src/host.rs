@@ -14810,6 +14810,16 @@ impl Headline {
     }
 }
 
+/// The build of the program, for the window's caption and log ([`name_build`]).
+static BUILD: OnceLock<&'static str> = OnceLock::new();
+
+/// Names the build that runs, which [`build_name`] returns when
+/// `LARP_BUILD` was not set at compile time of `larp-gpu`. The front end
+/// knows the name (`apps/larp` `stamp.rs`); set before the title starts.
+pub fn name_build(build: &'static str) {
+    let _ = BUILD.set(build);
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -15270,10 +15280,13 @@ impl Meter {
 /// `LARP_BUILD` said when it was compiled (a release build sets it, as `v1.2.4-amd`), or
 /// "dev" for any other build.
 pub fn build_name() -> &'static str {
-    match option_env!("LARP_BUILD") {
-        Some(name) if !name.trim().is_empty() => name.trim(),
-        _ => "dev",
+    if let Some(name) = option_env!("LARP_BUILD").map(str::trim).filter(|name| !name.is_empty()) {
+        return name;
     }
+    if let Some(name) = BUILD.get().map(|name| name.trim()).filter(|name| !name.is_empty()) {
+        return name;
+    }
+    "dev"
 }
 
 #[cfg(test)]
