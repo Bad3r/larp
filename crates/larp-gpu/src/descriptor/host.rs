@@ -2860,6 +2860,38 @@ fn with_slack(count: u32, element: u64) -> u32 {
     count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
 }
 
+/// The extra bytes of a typed view that can overlap an upload to its copy.
+pub(crate) fn buffer_copy_dependency_tail(view: &View, offset: u64, len: u64, available: u64) -> u64 {
+    let Some((stride, raw, format)) = view_elements(view) else {
+        return 0;
+    };
+    let untyped = if raw && format == DXGI_FORMAT_R32_TYPELESS.0 as u32 {
+        4
+    } else if format == DXGI_FORMAT_UNKNOWN.0 as u32 {
+        stride
+    } else {
+        0
+    };
+    let element = if stride > 0 {
+        u64::from(stride)
+    } else if raw {
+        4
+    } else {
+        crate::resource::element(format).map_or(0, |(bytes, _)| bytes)
+    };
+    if element == 0 {
+        return 0;
+    }
+    let Ok(count) = u32::try_from(len / element) else {
+        return 0;
+    };
+    if raw_window(offset, 0, count, untyped).is_some() {
+        return 0;
+    }
+    let host_count = u64::from(with_slack(count, element)).min(available / element);
+    (host_count * element).saturating_sub(len)
+}
+
 fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     let room = (width / element.max(1)).saturating_sub(first);
     match u32::try_from(room) {
@@ -3230,6 +3262,11 @@ fn made_buffer_dep_range(
     (len > 0).then(|| (from, from.saturating_add(len)))
 }
 
+/// Only copies with ranged waits need the widened descriptor's count.
+pub(crate) fn made_buffer_dep_count(nominal: u32, host_count: u32, raw_window: bool, ranged: bool) -> u32 {
+    if ranged && !raw_window { host_count } else { nominal }
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -3462,10 +3499,16 @@ fn buffer_srv_on(
         offset,
     );
     let orig_element = if window.is_some() { u64::from(untyped_element) } else { element };
+    let dep_count = made_buffer_dep_count(
+        structured.NumElements,
+        count,
+        window.is_some(),
+        shadow.fed() || shadow.pieces_buffer(),
+    );
     Some((
         on_grid,
         shift,
-        made_buffer_dep_range(shadow, address, structured.FirstElement, structured.NumElements, orig_element),
+        made_buffer_dep_range(shadow, address, structured.FirstElement, dep_count, orig_element),
     ))
 }
 
@@ -3597,7 +3640,8 @@ fn buffer_uav(
         offset,
     );
     let buffer = shadow.buffer.clone();
-    let dep = made_buffer_dep_range(&shadow, address, orig_first, orig_count, element).map(|(from, to)| MadeBufferDep {
+    let dep_count = made_buffer_dep_count(orig_count, count, window.is_some(), shadow.fed() || shadow.pieces_buffer());
+    let dep = made_buffer_dep_range(&shadow, address, orig_first, dep_count, element).map(|(from, to)| MadeBufferDep {
         shadow: shadow.shared(),
         from,
         to,

@@ -2045,7 +2045,7 @@ impl Shadow {
         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
         // The layer's card buffer: only held.
         if self.owned {
-            self.owned_use(list, address, len, ask);
+            self.owned_use(list, address, len, ask, 0);
             return;
         }
         let len = len.min(self.start + self.len - address);
@@ -2089,8 +2089,16 @@ impl Shadow {
     /// if a write lock on the object is open now: a list's read of it under
     /// an open lock is asked here, or follows an ask in the same list made
     /// while that lock was open (`crate::bufobj::opened`).
-    pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
-        self.owned_use_inner(list, address, asked, ask, true)
+    /// `dep_tail` covers extra bytes accessible through a typed descriptor.
+    pub(crate) fn owned_use(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        asked: u64,
+        ask: crate::askwhy::Ask,
+        dep_tail: u64,
+    ) -> bool {
+        self.owned_use_inner(list, address, asked, ask, Some(dep_tail))
     }
 
     fn owned_use_inner(
@@ -2099,11 +2107,12 @@ impl Shadow {
         address: u64,
         asked: u64,
         ask: crate::askwhy::Ask,
-        record_copy_dep: bool,
+        dep_tail: Option<u64>,
     ) -> bool {
         let len = asked.min(self.start + self.len - address);
-        let first = if record_copy_dep {
-            list.hold_copy_range(self, self.offset(address), len)
+        let first = if let Some(dep_tail) = dep_tail {
+            let dep_len = len.saturating_add(dep_tail).min(self.left(address));
+            list.hold_copy_range(self, self.offset(address), dep_len)
         } else {
             list.hold_copy_lifetime(self)
         };
@@ -2150,7 +2159,7 @@ impl Shadow {
     ) {
         if self.owned {
             if bound {
-                self.owned_use_inner(list, address, len, ask, false);
+                self.owned_use_inner(list, address, len, ask, None);
             }
             return;
         }
@@ -2166,7 +2175,7 @@ impl Shadow {
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
         if self.owned {
-            self.owned_use(list, address, len, ask);
+            self.owned_use(list, address, len, ask, 0);
             return;
         }
         let len = len.min(self.start + self.len - address);
