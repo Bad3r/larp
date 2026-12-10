@@ -8920,7 +8920,17 @@ fn readable(
         // every use.
         let declared = kind == ResourceType::Uav && !shadow.writes_stay();
         if shadow.only_held() {
-            let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
+            let dep_tail = if matches!(kind, ResourceType::Srv | ResourceType::Uav)
+                && (shadow.fed() || shadow.pieces_buffer())
+            {
+                // A fed SRV's element-grid alias still reads the canonical copy's uploads.
+                let offset = shadow.offset(address);
+                let available = shadow.left(address).min(shadow.host_shape().0.saturating_sub(offset));
+                crate::descriptor::host::buffer_copy_dependency_tail(view, offset, len, available)
+            } else {
+                0
+            };
+            let _first = shadow.owned_use(list, address, len, Ask::sized(who, len), dep_tail);
             steady = match (shadow.uploaded(), declared) {
                 (_, true) => None,
                 (true, false) => Some(Steady::Object),

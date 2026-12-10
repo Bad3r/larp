@@ -362,6 +362,68 @@ mod tests {
     }
 
     #[test]
+    fn typed_view_slack_orders_overlapping_uploads_only() {
+        use crate::descriptor::View;
+        use crate::descriptor::host::{buffer_copy_dependency_tail, buffer_range, made_buffer_dep_count};
+
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        let mut srv_words = [0; 16];
+        srv_words[..7].copy_from_slice(&[42, 1, 0x1688, 0, 0, 0, 7200]);
+        let mut uav_words = [0; 16];
+        uav_words[..5].copy_from_slice(&[42, 1, 0, 0, 7200]);
+        let srv = View::Placed(false, resource, srv_words);
+        let uav = View::Placed(true, resource, uav_words);
+        let mut tracker = CopyTracker::default();
+        let buffer = 1;
+        tracker.record_batch(1, [(buffer, 28_800, 28_804)].into_iter());
+        tracker.record_batch(2, [(buffer, 32_896, 32_900)].into_iter());
+
+        // Direct SRV and UAV accesses include the tail, and the next upload
+        // starts exactly at the exclusive end of that dependency.
+        for view in [&srv, &uav] {
+            let (offset, len) = buffer_range(view).unwrap();
+            assert_eq!((offset, len), (0, 28_800));
+            let tail = buffer_copy_dependency_tail(view, offset, len, 65_536);
+            assert_eq!(tail, 4_096);
+            assert_eq!(buffer_copy_dependency_tail(view, offset, len, 28_806), 4);
+            assert_eq!(buffer_copy_dependency_tail(view, offset, len, 0), 0);
+            assert_eq!(buffer_copy_dependency_tail(view, offset, len, 3), 0);
+
+            let mut direct = CopyReads::default();
+            direct.add_range(buffer, offset, offset + len + tail);
+            direct.finalize();
+            assert_eq!(tracker.needed_fence(0, |b, s, e| direct.meets_direct(b, s, e)), 1);
+        }
+
+        // Bindless uses the host's element count for an exact ranged pick,
+        // while raw windows and untracked copies retain their nominal count.
+        let bound_count = made_buffer_dep_count(7200, 8224, false, true);
+        assert_eq!(made_buffer_dep_count(7200, 7201, false, true), 7201);
+        assert_eq!(made_buffer_dep_count(0, 0, false, true), 0);
+        assert_eq!(made_buffer_dep_count(7200, 8224, true, true), 7200);
+        assert_eq!(made_buffer_dep_count(7200, 8224, false, false), 7200);
+        let mut bindless = CopyReads::default();
+        bindless.add_heap(42);
+        bindless.finalize();
+        let bindless_ranges = [(0, u64::from(bound_count) * 4)];
+        let mut heap_meets = crate::draw::test_span_heap_predicate(buffer, 0, &bindless_ranges);
+        assert_eq!(tracker.needed_fence(0, |b, s, e| bindless.meets_with(b, s, e, &mut heap_meets)), 1);
+
+        let empty = View::Constant(0, 0);
+        assert_eq!(buffer_copy_dependency_tail(&empty, 0, 0, 65_536), 0);
+        assert_eq!(buffer_copy_dependency_tail(&srv, 0, 0, 65_536), 0);
+        uav_words[0] = 39; // R32_TYPELESS
+        uav_words[8] = 1; // D3D12_BUFFER_UAV_FLAG_RAW
+        let raw = View::Placed(true, resource, uav_words);
+        assert_eq!(buffer_copy_dependency_tail(&raw, 0, 28_800, 65_536), 0);
+        srv_words[0] = 0; // DXGI_FORMAT_UNKNOWN
+        srv_words[7] = 4;
+        let structured = View::Placed(false, resource, srv_words);
+        assert_eq!(buffer_copy_dependency_tail(&structured, 0, 28_800, 65_536), 0);
+    }
+
+    #[test]
     fn copy_tracker_records_prunes_and_returns_highest_matching_fence() {
         let mut tracker = CopyTracker::default();
         assert!(tracker.is_empty());
