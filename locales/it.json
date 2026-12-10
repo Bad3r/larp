@@ -368,6 +368,8 @@
         "setting.sharpen_intensity.label": "Intensità nitidezza (avanz.)",
         "setting.small_cull_threshold.about": "Dimensione sotto la quale gli oggetti piccoli non vengono disegnati.",
         "setting.small_cull_threshold.label": "Dimensione di scarto degli oggetti piccoli",
+        "setting.speaker_gain.about": "Volume dei suoni dell'altoparlante del controller (telefono, GPS, radio) riprodotti sull'altoparlante del DualSense: guadagno in dB aggiunto al volume del gioco. Richiede un DualSense via USB.",
+        "setting.speaker_gain.label": "Volume altoparlante controller",
         "setting.ssro_sample_count.about": "Campioni dei riflessi e dell'occlusione screen-space.",
         "setting.ssro_sample_count.label": "Campioni screen-space",
         "setting.start_reason.no_update_hook": "nessun hook della condizione di aggiornamento del gestore impostazioni",
