@@ -67,9 +67,47 @@ pub(crate) fn writes(state: u32) -> bool {
     state & WRITE_STATES != 0
 }
 
+/// The phone camera draws its photo into a single-sample, one-level, linear
+/// 960x536 RGBA8 render target before the title's CPU encodes it from title
+/// memory. A draw into, or a clear of, that target is a write the CPU reads.
+///
+/// `resource` is an object the title is using in the call being handled:
+/// its description is read, so this is not for an address kept from an
+/// earlier call, whose resource the title may have released since (those
+/// are looked up by address, [`buffers::phone_photos`]). False with the
+/// photo copy-back turned off (`LARP_PHONE_PHOTO_BACK=0`).
+pub(crate) fn render_target_wanted(resource: crate::object::This) -> bool {
+    const PHOTO: (u64, u32, u32) = (960, 536, 28);
+    buffers::phone_photo_enabled()
+        && crate::resource::is_resource(resource)
+        && crate::resource::linear_render_target_kind(resource) == Some(PHOTO)
+}
+
+/// Whether `runs` wrote the phone camera's photo target. Such a submission
+/// is run and waited for (`crate::queue`), not sent ahead: the title's CPU
+/// reads the target's memory as soon as its submission returns, so the copy
+/// into it must have landed by then.
+///
+/// The lists name what they wrote by address, and the title may have
+/// released a resource since it recorded the write: the addresses are
+/// looked up among the photo targets whose writes were noted with the
+/// resource live ([`buffers::note_photo_write`]), never read.
+pub(crate) fn photo_written(runs: &[&HostList]) -> bool {
+    let photos = buffers::phone_photos();
+    !photos.is_empty() && runs.iter().any(|run| run.wrote_any(|resource| photos.contains(&resource)))
+}
+
+/// Whether a phone-camera photo target may be written: false until one
+/// is, so a submission collects its lists for [`photo_written`] only then.
+pub(crate) fn photo_pending() -> bool {
+    buffers::any_phone_photo()
+}
+
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// Phone-photo copies carry their own dedicated readback block so overlapping
+/// submissions never clobber an in-flight CPU landing.
+pub(crate) struct Back(Arc<buffers::Kept>, u64, Option<buffers::Block>);
 
 /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
 fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
@@ -175,6 +213,9 @@ pub(crate) fn mapped(
         return None;
     }
     add(MAP_READ, 1);
+    if render_target_wanted(resource) {
+        tracing::info!(resource = resource as usize, "phone photo target: read Map");
+    }
     // The read range's start (`D3D12_RANGE::Begin`): the offset the title
     // adds to the answer.
     let mut begin = [0u8; 8];
@@ -245,13 +286,13 @@ pub(crate) fn behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for (i, (_, copy)) in kept.iter().enumerate() {
-        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
+    for (i, item) in kept.iter().enumerate() {
+        if !first_pointer(&kept, i, |item| Arc::as_ptr(&item.copy) as usize) {
             continue;
         }
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        let (there, back) = crate::barriers::bracket(&item.copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
-            moved.push(Arc::as_ptr(copy) as usize);
+            moved.push(Arc::as_ptr(&item.copy) as usize);
         }
         to.extend(there);
         from.extend(back);
@@ -264,23 +305,28 @@ pub(crate) fn behind(
         readbacks::record(list, &buffer_copies);
     });
     let Some(list) = list else {
-        buffers::not_recorded(&kept);
+        buffers::not_recorded(kept);
         readbacks::not_recorded(&buffer_copies);
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(
+            kept.into_iter()
+                .map(|item| Back(item.kept, frame, item.slot))
+                .collect(),
+        );
     }
     Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted (`buffers::ran`), and for phone-camera photo targets landed
+/// into title memory.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
-        buffers::ran(&k, sent);
+    for Back(k, sent, slot) in backs {
+        buffers::ran(&k, sent, slot);
     }
 }
 
