@@ -368,8 +368,40 @@ static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 /// between two polls).
 static HOST_PACKET_STEPS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 
-/// What a read of a host slot with a pad feeds besides its state, for
-/// either host source: the counts of its packet number ([`HOST_PACKETS`],
+#[derive(Clone, Copy)]
+enum PadSource {
+    Generic,
+    PlayStation,
+}
+
+impl PadSource {
+    fn input_if_pressed(self, pad: &PadState) -> Option<LastInput> {
+        pad.pressed().then_some(match self {
+            Self::Generic => LastInput::Pad,
+            Self::PlayStation => LastInput::PlayStationPad,
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_active_pad_reads_report_their_source_kind() {
+    let idle = PadState::default();
+    let pressed = PadState { buttons: A, ..idle };
+    let moved = PadState { left_x: -0.5, ..idle };
+    for (source, kind) in [
+        (PadSource::Generic, LastInput::Pad),
+        (PadSource::PlayStation, LastInput::PlayStationPad),
+    ] {
+        assert_eq!(source.input_if_pressed(&idle), None);
+        assert_eq!(source.input_if_pressed(&pressed), Some(kind));
+        assert_eq!(source.input_if_pressed(&moved), Some(kind));
+        assert_eq!(source.input_if_pressed(&idle), None);
+    }
+}
+
+/// What a read of a host slot with a pad feeds besides its state: the
+/// counts of its packet number ([`HOST_PACKETS`],
 /// [`HOST_PACKET_STEPS`]), a debug line per press and release, and
 /// [`HOST_PAD_USED`].
 #[derive(Default)]
@@ -384,7 +416,7 @@ struct Packets {
 impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
-    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, source: PadSource) {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -405,12 +437,12 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
-        if pad.pressed() {
-            note_input(LastInput::Pad);
-        }
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
-            HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: first activity on a host pad");
+        if let Some(input) = source.input_if_pressed(pad) {
+            note_input(input);
+            if !HOST_PAD_USED.load(Ordering::Relaxed) {
+                HOST_PAD_USED.store(true, Ordering::Relaxed);
+                tracing::debug!(slot, "input: first activity on a host pad");
+            }
         }
     }
 
@@ -1918,7 +1950,7 @@ mod host {
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
                     let pad = convert(&state.Gamepad);
-                    self.packets.read(slot, state.dwPacketNumber, down, &pad);
+                    self.packets.read(slot, state.dwPacketNumber, down, &pad, PadSource::Generic);
                     return Some(pad);
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
