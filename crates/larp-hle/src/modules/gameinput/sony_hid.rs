@@ -9,7 +9,7 @@
 //! Windows, or when `LARP_SONY_PAD=0` — everything transparently delegates to
 //! the inner host source (SDL3 or XInput).
 
-use super::{KeyState, Packets, PadState, Rumbler, Source, host};
+use super::{KeyState, Packets, PadSource, PadState, Rumbler, Source, host};
 
 struct SonyHid {
     inner: Box<dyn Source>,
@@ -33,7 +33,7 @@ impl Source for SonyHid {
                 let down = u32::from(host::xinput_buttons(pad.buttons))
                     | (u32::from(pad.left_trigger >= 0.5) << 16)
                     | (u32::from(pad.right_trigger >= 0.5) << 17);
-                self.packets.read(0, st.packet, down, &pad);
+                self.packets.read(0, st.packet, down, &pad, PadSource::PlayStation);
                 self.was_live = true;
                 return Some(pad);
             }
