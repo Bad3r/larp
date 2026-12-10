@@ -1,8 +1,8 @@
-//! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
-//! needs the store service (catalog, consumables, purchase and update
-//! pages, collection ids, update checks) fails with the documented store
-//! network error.
+//! XStore as an offline console answers it: the game's own licence,
+//! package licences, and durable add-ons are always local, active, and
+//! valid; what needs the store service (catalog, consumables, purchase
+//! and update pages, collection ids, update checks) fails with the
+//! documented store network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -54,7 +54,6 @@ type Handle = *const c_void;
 static CONTEXT: u8 = 0;
 static QUERY: u8 = 0;
 static VALID: u8 = 0;
-static INVALID: u8 = 0;
 fn handle(of: &'static u8) -> Handle {
     (of as *const u8).cast()
 }
@@ -89,7 +88,7 @@ extern "system" fn associated_products_async(
     offline(block, "associated products")
 }
 
-/// The user owns no add-ons: an empty query.
+/// Offline entitled-products query is always empty.
 extern "system" fn entitled_products_async(
     _: This,
     _: Handle,
@@ -123,36 +122,31 @@ extern "system" fn next_page_async(_: This, _: Handle, block: *mut AsyncBlock) -
     xasync::finished(block, (&raw const QUERY_CALL).cast(), E_ILLEGAL_METHOD_CALL)
 }
 
-fn license_for(owned: bool, block: *mut AsyncBlock) -> HRESULT {
-    let license = handle(if owned { &VALID } else { &INVALID });
+fn license_for(block: *mut AsyncBlock) -> HRESULT {
+    let license = handle(&VALID);
     xasync::finished_with(
         block,
         (&raw const LICENSE_CALL).cast(),
         Ok(xasync::bytes(license)),
     )
 }
-/// Only the game's own package is installed, so only its licence is valid.
+/// Every package license request succeeds with a valid license.
 extern "system" fn license_for_package_async(
     _: This,
     _: Handle,
-    package: *const c_char,
+    _: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let ours = text(package).is_some_and(|p| p == xpackage::identifier());
-    license_for(ours, block)
+    license_for(block)
 }
-/// The user owns no durables: their licences are not valid.
+/// Every durable add-on license request succeeds with a valid license.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
-    store_id: *const c_char,
+    _: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    license_for(block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -449,7 +443,10 @@ static VTABLE: Methods<76> = Methods([
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{c_char, c_void};
+
     use super::*;
+    use crate::modules::xgameruntime::QueryApiImpl;
 
     #[test]
     fn game_license_bytes_have_zeroed_padding_and_round_trip() {
@@ -479,5 +476,86 @@ mod tests {
         assert!(!out.is_trial);
         assert_eq!(out._pad0, [0; 2]);
         assert_eq!(out._pad1, [0; 4]);
+    }
+
+    fn blank_block() -> AsyncBlock {
+        AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }
+    }
+
+    fn query_durable_via_vtable(obj: This, ctx: Handle, store_id: *const c_char) -> bool {
+        // SAFETY: `obj` is our static `OBJECT` whose vtable layout is `VTABLE`.
+        let vtable = unsafe { *(obj as *const *const *const ()) };
+        let acquire: extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT =
+            unsafe { std::mem::transmute(*vtable.add(71)) };
+        let get_result: extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT =
+            unsafe { std::mem::transmute(*vtable.add(72)) };
+        let is_valid: extern "system" fn(This, Handle) -> bool =
+            unsafe { std::mem::transmute(*vtable.add(22)) };
+
+        let mut block = blank_block();
+        assert_eq!(acquire(obj, ctx, store_id, &mut block), S_OK);
+        let mut lic: Handle = std::ptr::null();
+        assert_eq!(get_result(obj, &mut block, &mut lic), S_OK);
+        assert!(!lic.is_null());
+        is_valid(obj, lic)
+    }
+
+    fn durable_object_and_context() -> (This, Handle) {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(QueryApiImpl(&PROVIDER, &DURABLES_IID, &mut raw), S_OK);
+        assert!(!raw.is_null());
+        let obj = raw as This;
+        let mut ctx: Handle = std::ptr::null();
+        assert_eq!(create_context(obj, std::ptr::null(), &mut ctx), S_OK);
+        (obj, ctx)
+    }
+
+    #[test]
+    fn durables_are_always_valid_and_store_is_offline() {
+        let (obj, ctx) = durable_object_and_context();
+
+        // Game license is active.
+        let mut gl_block = blank_block();
+        assert_eq!(game_license_async(obj, ctx, &mut gl_block), S_OK);
+        let mut gl = std::mem::MaybeUninit::<GameLicense>::zeroed();
+        assert_eq!(game_license_result(obj, &mut gl_block, gl.as_mut_ptr()), S_OK);
+        // SAFETY: `game_license_result` returned `S_OK` and initialized `gl`.
+        let gl = unsafe { gl.assume_init() };
+        assert!(gl.is_active);
+        assert!(!gl.is_trial);
+
+        // Online store calls fail with NETWORK_ERROR.
+        let mut off_block = blank_block();
+        assert_eq!(associated_products_async(obj, ctx, 0, 10, &mut off_block), S_OK);
+        assert_eq!(status(obj, &mut off_block), NETWORK_ERROR);
+
+        // All durable license queries return valid licenses.
+        for store_id in [
+            std::ptr::null(),
+            c"".as_ptr(),
+            c"9XYZ".as_ptr(),
+            c"9PN4LLBR8RCH".as_ptr(),
+            c"9PLVSSH8849X".as_ptr(),
+        ] {
+            assert!(query_durable_via_vtable(obj, ctx, store_id));
+        }
+    }
+
+    #[test]
+    fn package_license_is_always_valid() {
+        let (obj, ctx) = durable_object_and_context();
+        for package in [std::ptr::null(), c"".as_ptr(), c"OTHERPKG".as_ptr()] {
+            let mut block = blank_block();
+            assert_eq!(license_for_package_async(obj, ctx, package, &mut block), S_OK);
+            let mut lic: Handle = std::ptr::null();
+            assert_eq!(license_result(obj, &mut block, &mut lic), S_OK);
+            assert!(!lic.is_null());
+            assert!(is_license_valid(obj, lic));
+        }
     }
 }
