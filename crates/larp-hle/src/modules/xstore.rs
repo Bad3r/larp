@@ -1,13 +1,11 @@
-//! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); durable add-ons default to
-//! unowned unless configured via `LARP_OWNED_DURABLES`; what needs the
-//! store service (catalog, consumables, purchase and update pages,
-//! collection ids, update checks) fails with the documented store
-//! network error.
+//! XStore as an offline console answers it: the game's own licence,
+//! package licences, and durable add-ons are always local, active, and
+//! valid; what needs the store service (catalog, consumables, purchase
+//! and update pages, collection ids, update checks) fails with the
+//! documented store network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
-use std::sync::{Mutex, OnceLock};
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
 use super::xgameruntime::{
@@ -56,7 +54,6 @@ type Handle = *const c_void;
 static CONTEXT: u8 = 0;
 static QUERY: u8 = 0;
 static VALID: u8 = 0;
-static INVALID: u8 = 0;
 fn handle(of: &'static u8) -> Handle {
     (of as *const u8).cast()
 }
@@ -91,8 +88,7 @@ extern "system" fn associated_products_async(
     offline(block, "associated products")
 }
 
-/// Offline entitled-products query is always empty; configured durables in
-/// `LARP_OWNED_DURABLES` apply only to `license_for_durables_async`.
+/// Offline entitled-products query is always empty.
 extern "system" fn entitled_products_async(
     _: This,
     _: Handle,
@@ -126,146 +122,31 @@ extern "system" fn next_page_async(_: This, _: Handle, block: *mut AsyncBlock) -
     xasync::finished(block, (&raw const QUERY_CALL).cast(), E_ILLEGAL_METHOD_CALL)
 }
 
-fn license_for(owned: bool, block: *mut AsyncBlock) -> HRESULT {
-    let license = handle(if owned { &VALID } else { &INVALID });
+fn license_for(block: *mut AsyncBlock) -> HRESULT {
+    let license = handle(&VALID);
     xasync::finished_with(
         block,
         (&raw const LICENSE_CALL).cast(),
         Ok(xasync::bytes(license)),
     )
 }
-/// Only the game's own package is installed, so only its licence is valid.
+/// Every package license request succeeds with a valid license.
 extern "system" fn license_for_package_async(
     _: This,
     _: Handle,
-    package: *const c_char,
+    _: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let ours = text(package).is_some_and(|p| p == xpackage::identifier());
-    license_for(ours, block)
+    license_for(block)
 }
-/// Parses a comma- or whitespace-separated list of ASCII alphanumeric Xbox
-/// Store durable IDs. Empty values and `none`/`off`/`false`/`0` disable durable
-/// grants; invalid tokens are logged and skipped.
-fn parse_owned_durables(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.eq_ignore_ascii_case("off")
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed == "0"
-    {
-        return Vec::new();
-    }
-    let mut ids = Vec::new();
-    for token in trimmed.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
-        if token.is_empty() {
-            continue;
-        }
-        if !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            tracing::warn!(token, "store: ignoring invalid owned durable id");
-            continue;
-        }
-        if !ids
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(token))
-        {
-            ids.push(token.to_ascii_uppercase());
-        }
-    }
-    ids
-}
-
-/// Resolves configured durables from `LARP_OWNED_DURABLES`, falling back to
-/// `LARP_OWNED` (upstream name) and then `VICTORY_OWNED_DURABLES` only when
-/// earlier variables are unset.
-fn resolve_owned_durables(
-    larp_durables: Option<&str>,
-    larp_owned: Option<&str>,
-    victory: Option<&str>,
-) -> Vec<String> {
-    let raw = larp_durables.or(larp_owned).or(victory).unwrap_or_default();
-    parse_owned_durables(raw)
-}
-
-/// Configured durable store IDs (`LARP_OWNED_DURABLES`, falling back to
-/// `LARP_OWNED` and `VICTORY_OWNED_DURABLES`).
-fn owned_durables() -> &'static [String] {
-    static OWNED: OnceLock<Vec<String>> = OnceLock::new();
-    OWNED.get_or_init(|| {
-        let larp_durables = std::env::var("LARP_OWNED_DURABLES").ok();
-        let larp_owned = std::env::var("LARP_OWNED").ok();
-        let victory = std::env::var("VICTORY_OWNED_DURABLES").ok();
-        let ids = resolve_owned_durables(
-            larp_durables.as_deref(),
-            larp_owned.as_deref(),
-            victory.as_deref(),
-        );
-        if !ids.is_empty() {
-            tracing::info!(?ids, "store: configured owned durables");
-        }
-        ids
-    })
-}
-
-fn is_durable_owned(store_id: Option<&str>, owned_ids: &[String]) -> bool {
-    store_id.is_some_and(|id| owned_ids.iter().any(|owned| id.eq_ignore_ascii_case(owned)))
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static TEST_OWNED_DURABLES: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Logs the first observation of each `(store_id, owned)` pair at info level
-/// (bounded) so release logs confirm what the title queried without spamming;
-/// repeat observations log at debug level.
-fn log_durable_query(store_id: Option<&str>, owned: bool) {
-    const MAX_LOGGED: usize = 64;
-    static SEEN: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
-
-    let display_id = store_id.unwrap_or("<null>");
-    let first = {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.len() < MAX_LOGGED
-            && !seen
-                .iter()
-                .any(|(id, was_owned)| *was_owned == owned && id == display_id)
-        {
-            seen.push((display_id.to_owned(), owned));
-            true
-        } else {
-            false
-        }
-    };
-    if first {
-        tracing::info!(store_id = display_id, owned, "store: durable license query");
-    } else {
-        tracing::debug!(store_id = display_id, owned, "store: durable license query");
-    }
-}
-
-/// Durables are unowned unless their store ID is listed in `LARP_OWNED_DURABLES`.
+/// Every durable add-on license request succeeds with a valid license.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
-    store_id: *const c_char,
+    _: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let id = text(store_id);
-    #[cfg(test)]
-    let owned = TEST_OWNED_DURABLES.with(|cell| {
-        if let Some(ids) = cell.borrow().as_deref() {
-            is_durable_owned(id.as_deref(), ids)
-        } else {
-            is_durable_owned(id.as_deref(), owned_durables())
-        }
-    });
-    #[cfg(not(test))]
-    let owned = is_durable_owned(id.as_deref(), owned_durables());
-    log_durable_query(id.as_deref(), owned);
-    license_for(owned, block)
+    license_for(block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -526,29 +407,10 @@ static VTABLE: Methods<76> = Methods([
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::{CStr, c_char, c_void};
+    use std::ffi::{c_char, c_void};
 
     use super::*;
     use crate::modules::xgameruntime::QueryApiImpl;
-
-    struct TestDurablesGuard;
-
-    impl TestDurablesGuard {
-        fn set(ids: Vec<String>) -> Self {
-            TEST_OWNED_DURABLES.with(|cell| {
-                *cell.borrow_mut() = Some(ids);
-            });
-            Self
-        }
-    }
-
-    impl Drop for TestDurablesGuard {
-        fn drop(&mut self) {
-            TEST_OWNED_DURABLES.with(|cell| {
-                *cell.borrow_mut() = None;
-            });
-        }
-    }
 
     fn blank_block() -> AsyncBlock {
         AsyncBlock {
@@ -588,52 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_owned_durables_handles_disabled_and_lists() {
-        assert!(parse_owned_durables("").is_empty());
-        assert!(parse_owned_durables("   ").is_empty());
-        assert!(parse_owned_durables("none").is_empty());
-        assert!(parse_owned_durables("NONE").is_empty());
-        assert!(parse_owned_durables("Off").is_empty());
-        assert!(parse_owned_durables("false").is_empty());
-        assert!(parse_owned_durables("0").is_empty());
-
-        assert_eq!(
-            parse_owned_durables("9PN4LLBR8RCH, 9PLVSSH8849X"),
-            vec!["9PN4LLBR8RCH", "9PLVSSH8849X"]
-        );
-        assert_eq!(
-            parse_owned_durables("  9pn4llbr8rch   9PLVSSH8849X, 9PN4LLBR8RCH , "),
-            vec!["9PN4LLBR8RCH", "9PLVSSH8849X"]
-        );
-        // Non-ASCII and punctuation tokens are skipped.
-        assert_eq!(
-            parse_owned_durables("9PN4LLBR8RCH, bad;id, é9, \u{FFFD}, 9PLVSSH8849X"),
-            vec!["9PN4LLBR8RCH", "9PLVSSH8849X"]
-        );
-        assert!(parse_owned_durables("bad;id, 9PN-1").is_empty());
-    }
-
-    #[test]
-    fn resolve_owned_durables_respects_larp_precedence() {
-        assert_eq!(
-            resolve_owned_durables(None, None, Some("9PN4LLBR8RCH")),
-            vec!["9PN4LLBR8RCH"]
-        );
-        assert_eq!(
-            resolve_owned_durables(None, Some("9PLVSSH8849X"), Some("9PN4LLBR8RCH")),
-            vec!["9PLVSSH8849X"]
-        );
-        assert!(resolve_owned_durables(Some("none"), Some("9PLVSSH8849X"), Some("9PN4LLBR8RCH")).is_empty());
-        assert!(resolve_owned_durables(Some(""), None, Some("9PN4LLBR8RCH")).is_empty());
-        assert_eq!(
-            resolve_owned_durables(Some("9PLVSSH8849X"), Some("9ABC12345678"), Some("9PN4LLBR8RCH")),
-            vec!["9PLVSSH8849X"]
-        );
-    }
-
-    #[test]
-    fn default_durables_are_unowned_and_store_is_offline() {
-        let _guard = TestDurablesGuard::set(Vec::new());
+    fn durables_are_always_valid_and_store_is_offline() {
         let (obj, ctx) = durable_object_and_context();
 
         // Game license is active.
@@ -651,29 +468,28 @@ mod tests {
         assert_eq!(associated_products_async(obj, ctx, 0, 10, &mut off_block), S_OK);
         assert_eq!(status(obj, &mut off_block), NETWORK_ERROR);
 
-        // With no configured durables, all durable IDs are invalid.
-        assert!(!query_durable_via_vtable(obj, ctx, c"9XYZ".as_ptr()));
-        assert!(!query_durable_via_vtable(obj, ctx, c"9PN4LLBR8RCH".as_ptr()));
-        assert!(!query_durable_via_vtable(obj, ctx, c"9PLVSSH8849X".as_ptr()));
+        // All durable license queries return valid licenses.
+        for store_id in [
+            std::ptr::null(),
+            c"".as_ptr(),
+            c"9XYZ".as_ptr(),
+            c"9PN4LLBR8RCH".as_ptr(),
+            c"9PLVSSH8849X".as_ptr(),
+        ] {
+            assert!(query_durable_via_vtable(obj, ctx, store_id));
+        }
     }
 
     #[test]
-    fn configured_durables_return_valid_licenses() {
-        let _guard = TestDurablesGuard::set(parse_owned_durables("9PN4LLBR8RCH, 9PLVSSH8849X"));
+    fn package_license_is_always_valid() {
         let (obj, ctx) = durable_object_and_context();
-
-        assert!(!query_durable_via_vtable(obj, ctx, c"9XYZ".as_ptr()));
-        assert!(query_durable_via_vtable(obj, ctx, c"9PN4LLBR8RCH".as_ptr()));
-        assert!(query_durable_via_vtable(obj, ctx, c"9PLVSSH8849X".as_ptr()));
-        assert!(query_durable_via_vtable(obj, ctx, c"9pn4llbr8rch".as_ptr()));
-        assert!(query_durable_via_vtable(obj, ctx, c"9PlVsSh8849x".as_ptr()));
-
-        // Null, empty, whitespace-padded, and malformed UTF-8 IDs stay invalid.
-        assert!(!query_durable_via_vtable(obj, ctx, std::ptr::null()));
-        assert!(!query_durable_via_vtable(obj, ctx, c"".as_ptr()));
-        let padded = CStr::from_bytes_with_nul(b" 9PN4LLBR8RCH \0").unwrap();
-        assert!(!query_durable_via_vtable(obj, ctx, padded.as_ptr()));
-        let bad_utf8 = CStr::from_bytes_with_nul(b"9PN4LLBR8RCH\xff\0").unwrap();
-        assert!(!query_durable_via_vtable(obj, ctx, bad_utf8.as_ptr()));
+        for package in [std::ptr::null(), c"".as_ptr(), c"OTHERPKG".as_ptr()] {
+            let mut block = blank_block();
+            assert_eq!(license_for_package_async(obj, ctx, package, &mut block), S_OK);
+            let mut lic: Handle = std::ptr::null();
+            assert_eq!(license_result(obj, &mut block, &mut lic), S_OK);
+            assert!(!lic.is_null());
+            assert!(is_license_valid(obj, lic));
+        }
     }
 }
