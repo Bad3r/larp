@@ -322,6 +322,10 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Static Zen 2 ISA patcher for CPUs lacking CLZERO / MWAITX / SSE4a insertq (opt-out LARP_PATCH_ZEN2=0).
+    apply_zen2_patches(&image);
+    // Screen-effect binary patches (opt-in, byte-verified against 1.0.2.1).
+    apply_screen_effect_patches(&image);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -1212,5 +1216,83 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+/// Statically patches Zen 2 `clzero` loops, `monitorx`/`mwaitx` spin-waits, and
+/// `insertq` sites on CPUs lacking them natively before any title thread starts.
+fn apply_zen2_patches(image: &larp_loader::LoadedImage) {
+    if std::env::var("LARP_PATCH_ZEN2")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    {
+        tracing::info!("zen2_patch: disabled via LARP_PATCH_ZEN2=0");
+        return;
+    }
+    // SAFETY: image is mapped and readable; no title thread has started yet.
+    let r = unsafe { larp_loader::zen2_patch::apply(image.base(), image.info().size_of_image as usize) };
+    tracing::info!(
+        host_has_clzero = r.host_has_clzero,
+        host_has_mwaitx = r.host_has_mwaitx,
+        clzero_patched = r.clzero_patched,
+        wait_patched = r.wait_patched,
+        mismatched = r.mismatched,
+        host_has_sse4a = r.host_has_sse4a,
+        insertq_patched = r.insertq_patched,
+        "zen2_patch: load-time Zen 2 ISA patch pass complete"
+    );
+    // Report any fallback #UD emulation counts on the 5 s release perf line.
+    fn report_console_insn() {
+        static PREV: std::sync::Mutex<[u64; 3]> = std::sync::Mutex::new([0; 3]);
+        let now = larp_loader::console_insn_stats();
+        let mut last = PREV.lock().unwrap_or_else(|e| e.into_inner());
+        let d_emul = now[0].saturating_sub(last[0]);
+        let d_q = now[1].saturating_sub(last[1]);
+        if d_emul > 0 {
+            tracing::info!(
+                delta_ud = d_emul,
+                total_ud = now[0],
+                delta_vquery = d_q,
+                total_vquery = now[1],
+                zeroed_mib = now[2] >> 20,
+                "console_insn: #UD traps in window"
+            );
+            *last = now;
+        }
+    }
+    larp_gpu::on_every_report(report_console_insn);
+}
+
+fn env_flag_on(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// Applies opt-in binary screen-effect patches (`LARP_NO_AIM_VIGNETTE`,
+/// `LARP_NO_LENS_FLARE`) to the mapped title image before any title thread runs.
+fn apply_screen_effect_patches(image: &larp_loader::LoadedImage) {
+    use larp_loader::vi_patch::{Patched, apply_aim_vignette, apply_lens_flare};
+    let base = image.base();
+    let size = image.info().size_of_image as usize;
+
+    if env_flag_on("LARP_NO_AIM_VIGNETTE") {
+        // SAFETY: image is mapped and readable; no title thread has started yet.
+        match unsafe { apply_aim_vignette(base, size) } {
+            Patched::Done => tracing::info!("vi_patch: aim/fast-movement vignette disabled (LARP_NO_AIM_VIGNETTE=1)"),
+            Patched::Differs => tracing::warn!("vi_patch: aim vignette bytes differ from 1.0.2.1; left untouched"),
+            Patched::Failed(why) => tracing::warn!(why, "vi_patch: failed to patch aim vignette"),
+        }
+    }
+    if env_flag_on("LARP_NO_LENS_FLARE") {
+        // SAFETY: image is mapped and readable; no title thread has started yet.
+        match unsafe { apply_lens_flare(base, size) } {
+            Patched::Done => tracing::info!("vi_patch: lens flare disabled (LARP_NO_LENS_FLARE=1)"),
+            Patched::Differs => tracing::warn!("vi_patch: lens flare call bytes differ from 1.0.2.1; left untouched"),
+            Patched::Failed(why) => tracing::warn!(why, "vi_patch: failed to patch lens flare"),
+        }
     }
 }

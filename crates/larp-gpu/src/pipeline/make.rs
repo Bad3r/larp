@@ -433,8 +433,10 @@ static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
 const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
-/// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
+/// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM, and resume
+/// once headroom recovers to at least 6 GiB.
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+const DRAWN_RECOVER_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -480,23 +482,44 @@ fn retain_built_graphics(
     !low.load(Ordering::Relaxed)
 }
 
-fn refresh_drawn_commit_guard() {
-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+fn next_drawn_commit_low(was_low: bool, headroom_bytes: u64) -> bool {
+    if was_low {
+        headroom_bytes < DRAWN_RECOVER_COMMIT_HEADROOM_BYTES
+    } else {
+        drawn_commit_headroom_low(headroom_bytes)
+    }
+}
+
+fn refresh_drawn_commit_guard_with(commit: SystemCommit) {
+    let was_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+    let now_low = next_drawn_commit_low(was_low, commit.headroom());
+    if now_low == was_low {
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
-        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
-        if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                used_mib = commit.used >> 20,
-                limit_mib = commit.limit >> 20,
-                headroom_mib = commit.headroom() >> 20,
-                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
-            );
-        }
+    DRAWN_COMMIT_LOW.store(now_low, Ordering::Relaxed);
+    if now_low {
+        DRAWN_COMMIT_WARNED.store(true, Ordering::Relaxed);
+        tracing::warn!(
+            used_mib = commit.used >> 20,
+            limit_mib = commit.limit >> 20,
+            headroom_mib = commit.headroom() >> 20,
+            floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+            "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+        );
+    } else {
+        tracing::info!(
+            used_mib = commit.used >> 20,
+            limit_mib = commit.limit >> 20,
+            headroom_mib = commit.headroom() >> 20,
+            recover_mib = DRAWN_RECOVER_COMMIT_HEADROOM_BYTES >> 20,
+            "pipelines: Windows commit headroom recovered above 6 GiB; resuming drawn-pipeline and quad mask variant retention"
+        );
+    }
+}
+
+fn refresh_drawn_commit_guard() {
+    if let Some(commit) = SystemCommit::sample() {
+        refresh_drawn_commit_guard_with(commit);
     }
 }
 
@@ -1078,6 +1101,7 @@ fn feeder() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
+            crate::host::background_thread();
             let mut fed = false;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
@@ -1487,6 +1511,7 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+        crate::host::background_thread();
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
@@ -1683,6 +1708,7 @@ fn progress() {
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
+        crate::host::background_thread();
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
@@ -1705,8 +1731,8 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
-                        refresh_drawn_commit_guard();
+                    if keep_drawn_pipelines_enabled() {
+                        refresh_drawn_commit_guard_with(commit);
                     }
                 }
             }
@@ -2964,6 +2990,15 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn drawn_commit_guard_uses_hysteresis_and_recovers() {
+        assert!(!next_drawn_commit_low(false, 4 << 30));
+        assert!(next_drawn_commit_low(false, (4 << 30) - 1));
+        assert!(next_drawn_commit_low(true, 4 << 30));
+        assert!(next_drawn_commit_low(true, 5 << 30));
+        assert!(!next_drawn_commit_low(true, 6 << 30));
     }
 
     #[test]
