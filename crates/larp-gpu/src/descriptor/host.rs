@@ -60,6 +60,19 @@ fn null_kind_buf_uav(view: &View) -> u8 {
     }
 }
 
+/// The `SLOT_SHIFTS` value for a null view of `view`: `SHIFT_TEXTURE_UAV`
+/// for a texture unordered access view, `0` for every other kind.
+pub(super) fn null_shift_for(view: &View) -> u32 {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    match view {
+        View::Unordered(r, _, desc) if !(is_buffer(r) || desc.is_some_and(|d| d[1] == 1)) => {
+            larp_shader::emit::SHIFT_TEXTURE_UAV
+        }
+        View::Placed(true, resource, _) if resource[0] != 1 => larp_shader::emit::SHIFT_TEXTURE_UAV,
+        _ => 0,
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -1268,11 +1281,13 @@ impl HostHeap {
                 null_for(&view, self.cpu(index));
                 self.null_kind[index as usize]
                     .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
+                self.set_shift(index, null_shift_for(&view));
             }
             None => {
                 null_view(self.cpu(index));
                 self.null_kind[index as usize]
                     .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+                self.set_shift(index, 0);
             }
         }
         self.keep(index, None);
@@ -1472,7 +1487,7 @@ impl HostHeap {
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
-        self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+        self.set_shift(index, kept.as_ref().map_or_else(|| null_shift_for(view), |k| k.1));
         let kept = kept.map(|k| k.0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, crate::nullviews::last());
@@ -1487,7 +1502,7 @@ impl HostHeap {
     /// kind `view` is.
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
         null_for(view, self.cpu(index));
-        self.set_shift(index, 0);
+        self.set_shift(index, null_shift_for(view));
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
@@ -1989,7 +2004,11 @@ impl HostHeap {
                     super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
                 }
             }
-            self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            self.set_shift(
+                index,
+                kept.as_ref()
+                    .map_or_else(|| if self.sampler { 0 } else { null_shift_for(&view) }, |k| k.1),
+            );
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.
@@ -3703,7 +3722,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 )
             };
             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
-            Some((Some(texture.clone()), 0))
+            Some((Some(texture.clone()), larp_shader::emit::SHIFT_TEXTURE_UAV))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -5463,5 +5482,35 @@ mod tests {
             assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
             assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
         }
+    }
+
+    #[test]
+    fn null_shift_marks_texture_uavs_only() {
+        use larp_shader::emit::SHIFT_TEXTURE_UAV;
+        let tex_uav = View::Unordered(0, 0, Some([10, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let bare_uav = View::Unordered(0, 0, None);
+        let mut tex_resource = [0u32; 14];
+        tex_resource[0] = 3;
+        let placed_tex_uav = View::Placed(true, tex_resource, [0; 16]);
+
+        let buf_uav = View::Unordered(0, 0, Some([42, 1, 0, 0, 64, 0, 0, 0, 0, 0]));
+        let mut buf_resource = [0u32; 14];
+        buf_resource[0] = 1;
+        let placed_buf_uav = View::Placed(true, buf_resource, [42, 1, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let tex_srv = View::Shader(0, Some([10, 4, 0x1688, 0, 0, 0, 0, 0, 0, 0]));
+        let placed_tex_srv = View::Placed(false, tex_resource, [0; 16]);
+        let cbv = View::Constant(0x1000, 256);
+        let sampler = View::Sampler([0; 13]);
+
+        assert_eq!(null_shift_for(&tex_uav), SHIFT_TEXTURE_UAV);
+        assert_eq!(null_shift_for(&bare_uav), SHIFT_TEXTURE_UAV);
+        assert_eq!(null_shift_for(&placed_tex_uav), SHIFT_TEXTURE_UAV);
+
+        assert_eq!(null_shift_for(&buf_uav), 0);
+        assert_eq!(null_shift_for(&placed_buf_uav), 0);
+        assert_eq!(null_shift_for(&tex_srv), 0);
+        assert_eq!(null_shift_for(&placed_tex_srv), 0);
+        assert_eq!(null_shift_for(&cbv), 0);
+        assert_eq!(null_shift_for(&sampler), 0);
     }
 }
