@@ -418,6 +418,7 @@ fn env_values(s: &Setting) -> String {
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
         }
+        Target::SpeakerGain => "a finite number in dB".to_owned(),
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPerson => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv
@@ -1857,15 +1858,20 @@ mod tests {
         {
             let listed = env_values(def);
             for c in def.choices {
-                assert!(
-                    own_env(def, c.text).is_some(),
-                    "{}: {} not taken",
-                    def.key,
+                let gain;
+                let input = if def.target == Target::SpeakerGain {
+                    gain = c.value.to_string();
+                    &gain
+                } else {
                     c.text
-                );
+                };
+                assert!(own_env(def, input).is_some(), "{}: {input} not taken", def.key);
                 let named = !matches!(
                     def.target,
-                    Target::Field { .. } | Target::Sharpening | Target::Exposure
+                    Target::Field { .. }
+                        | Target::Sharpening
+                        | Target::Exposure
+                        | Target::SpeakerGain
                 );
                 if named {
                     assert!(
@@ -1910,6 +1916,14 @@ mod tests {
             own_env(by_key("language"), "auto"),
             Some(("auto".to_owned(), -1.0))
         );
+
+        let gain = by_key("speaker_gain");
+        assert_eq!(env_values(gain), "a finite number in dB");
+        assert_eq!(own_env(gain, " -3.5 "), Some(("-3.5".to_owned(), -3.5)));
+        assert_eq!(own_env(gain, "25"), Some(("25".to_owned(), 25.0)));
+        for rejected in ["4 dB", "NaN", "inf", "-inf"] {
+            assert_eq!(own_env(gain, rejected), None, "speaker_gain: {rejected}");
+        }
     }
 
     fn opt_with_title(key: &str, title: f64) -> Opt {
