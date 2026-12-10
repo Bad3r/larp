@@ -2520,6 +2520,13 @@ impl<B> Shifts<B> {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
         Self { buffer, card, held }
     }
+
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(super) fn for_test() -> (Self, *mut u32) {
+        let card = Box::leak(vec![0; larp_shader::emit::SLOT_STRIDES_COUNT as usize].into_boxed_slice())
+            .as_mut_ptr();
+        (Self::new(card), card)
+    }
 }
 
 /// Host slot `index` of the heap whose table is `shifts` (none: no table)
