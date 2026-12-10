@@ -164,7 +164,12 @@ pub fn run(
         let live = asked == PromptsAsked::Auto
             && larp_hle::modules::gameinput::mouse::controls_mode()
                 == larp_hle::modules::gameinput::mouse::ControlsMode::Auto;
-        let plan: Option<(Vec<Style>, larp_game::prompts::hook::Pick, &str)> = if live {
+        let preserve_override = preserve_ps5_prompt_override(
+            asked, live, at_start, larp_hle::modules::ps5_icons::has_gfx_override,
+        );
+        let plan: Option<(Vec<Style>, larp_game::prompts::hook::Pick, &str)> = if preserve_override {
+            None
+        } else if live {
             Some((
                 vec![Style::KeyCaps, Style::PlayStation],
                 Box::new(move || {
@@ -198,7 +203,9 @@ pub fn run(
                 }
             }
         }
-        larp_hle::modules::gameinput::install_dualsense_triggers();
+        if !larp_loader::sony_pad::enabled() {
+            larp_hle::modules::gameinput::install_dualsense_triggers();
+        }
     }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
@@ -308,6 +315,15 @@ pub fn run(
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // Native Sony PlayStation (DualSense & DualShock 4) effects and haptics hooks.
+    // `PadReleaseGuard` above calls `gameinput::shutdown()`, which also resets `sony_pad`.
+    let sony_hooks_known = larp_game::hooks::hooks(&hash).is_some();
+    // SAFETY: image is mapped and no title code has run yet.
+    unsafe {
+        let image_size = image.info().size_of_image as usize;
+        larp_loader::pad_effects::install(sony_hooks_known, image.base(), image_size);
+        larp_loader::haptics::install(sony_hooks_known, image.base(), image_size);
+    }
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
@@ -846,6 +862,18 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     style
 }
 
+// A custom icon movie draws PlayStation symbols in the stock Xbox frames.
+fn preserve_ps5_prompt_override(
+    asked: PromptsAsked,
+    live: bool,
+    at_start: Option<larp_game::prompts::Style>,
+    has_gfx_override: impl FnOnce() -> bool,
+) -> bool {
+    asked == PromptsAsked::Auto
+        && (live || at_start == Some(larp_game::prompts::Style::PlayStation))
+        && has_gfx_override()
+}
+
 /// What `LARP_PROMPTS=auto` shows under `LARP_CONTROLS=auto` for the last
 /// device used: key caps for the keyboard and mouse, PlayStation symbols for
 /// a native DualSense/DS4, and for another pad (XInput or SDL, which do not
@@ -888,7 +916,35 @@ fn pick_prompt_style(
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked};
+    use super::{
+        PromptsAsked, follow_last_input, pick_prompt_style, preserve_ps5_prompt_override, prompts_asked,
+    };
+
+    #[test]
+    fn custom_icon_movie_takes_precedence_for_automatic_playstation_prompts() {
+        let auto = PromptsAsked::Auto;
+        for start in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
+            assert!(preserve_ps5_prompt_override(auto, true, start, || true));
+            assert!(!preserve_ps5_prompt_override(auto, true, start, || false));
+        }
+        let ps = Some(Style::PlayStation);
+        assert!(preserve_ps5_prompt_override(auto, false, ps, || true));
+        assert!(!preserve_ps5_prompt_override(auto, false, ps, || false));
+
+        let unexpected = || panic!("the custom icon movie should not be loaded");
+        assert!(!preserve_ps5_prompt_override(auto, false, None, unexpected));
+        assert!(!preserve_ps5_prompt_override(
+            auto, false, Some(Style::KeyCaps), unexpected,
+        ));
+        for style in [Style::PlayStation, Style::KeyCaps] {
+            assert!(!preserve_ps5_prompt_override(
+                PromptsAsked::Forced(style), false, Some(style), unexpected,
+            ));
+        }
+        assert!(!preserve_ps5_prompt_override(
+            PromptsAsked::Xbox, false, None, unexpected,
+        ));
+    }
     use larp_hle::modules::gameinput::LastInput;
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
