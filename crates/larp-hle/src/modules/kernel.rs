@@ -501,6 +501,29 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
 /// where the process ends.
 pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
 
+/// Floors the title's `IDLE` (-15) and `LOWEST` (-2) thread priorities up to
+/// `BELOW_NORMAL` (-1) so busy workers cannot starve the title's streaming
+/// pager threads (`LARP_TITLE_PRIORITIES=0` disables).
+fn title_priority(asked: i32) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    const BELOW_NORMAL: i32 = -1;
+    match asked {
+        IDLE..=LOWEST => BELOW_NORMAL,
+        other => other,
+    }
+}
+
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let as_set = *AS_SET.get_or_init(|| {
+        std::env::var_os("LARP_TITLE_PRIORITIES").is_some_and(|v| v == "0")
+    });
+    let priority = if as_set { priority } else { title_priority(priority) };
+    // SAFETY: forwarding the title's thread handle to the host API.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+}
+
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
@@ -539,6 +562,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(__p___argc),
             hle_export!(__p___argv),
             hle_export!(_register_thread_local_exe_atexit_callback),
+            hle_export!(SetThreadPriority),
         ],
     }
 }
@@ -685,7 +709,7 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_abort_line, wide_to_code_page};
+    use super::{host_abort_line, title_priority, wide_to_code_page};
 
     #[test]
     fn module_filename_a_uses_the_requested_ansi_code_page() {
@@ -714,5 +738,15 @@ mod tests {
                  reports the fault) on thread {id:?} (victim): larp.exe+0x10 < ucrtbase.dll+0x20"
             )
         );
+    }
+
+    #[test]
+    fn title_priority_floors_idle_and_lowest_to_below_normal() {
+        assert_eq!(title_priority(-15), -1);
+        assert_eq!(title_priority(-2), -1);
+        assert_eq!(title_priority(-1), -1);
+        assert_eq!(title_priority(0), 0);
+        assert_eq!(title_priority(1), 1);
+        assert_eq!(title_priority(2), 2);
     }
 }

@@ -1074,10 +1074,62 @@ impl Physical {
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     Mutex::new(Physical {
         // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        next_page: FIRST_PAGE,
         ..Default::default()
     })
 });
+
+/// The first page number given out; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
+/// Numbers from here on do not survive the title's 21-bit `number >> 4`
+/// ([`FRAMES`]).
+const PAGE_LIMIT: usize = 1 << 25;
+
+/// Page-number recycling (on by default; `LARP_XMEM_BOUNDS=0` disables).
+/// Once page numbers would no longer fit the title's 21 bits
+/// (after 128 GiB cumulative allocations in one session), freed page numbers
+/// are recycled instead of wrapping/truncating inside the title.
+fn xmem_bounds() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("LARP_XMEM_BOUNDS").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// Lowest start from [`FIRST_PAGE`] where `len` (a multiple of [`FRAMES`])
+/// numbers below [`PAGE_LIMIT`] are outside sorted `used`.
+fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
+    let mut start = FIRST_PAGE;
+    for at in used.into_iter().chain([PAGE_LIMIT]) {
+        if at.checked_sub(start).is_some_and(|gap| gap >= len) {
+            return Some(start);
+        }
+        start = start.max(at.checked_add(FRAMES)?);
+    }
+    None
+}
+
+impl Physical {
+    fn take_pages(&mut self, n: usize) -> Option<usize> {
+        if !xmem_bounds() {
+            let first = self.next_page;
+            self.next_page += n * FRAMES;
+            return Some(first);
+        }
+        let len = n.checked_mul(FRAMES)?;
+        if let Some(end) = self.next_page.checked_add(len).filter(|&end| end <= PAGE_LIMIT) {
+            let first = self.next_page;
+            self.next_page = end;
+            return Some(first);
+        }
+        static REUSING: std::sync::Once = std::sync::Once::new();
+        REUSING.call_once(|| {
+            tracing::info!("xmem: page numbers reached 21-bit limit, recycling freed pages");
+        });
+        let mut used: Vec<usize> = self.pages.keys().copied().collect();
+        used.sort_unstable();
+        free_run(used, len)
+    }
+}
 
 fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
@@ -1143,10 +1195,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
-    counter_add(&PHYSICAL_BYTES, size);
+
     let mut physical = physical();
-    let first = physical.next_page;
-    physical.next_page += n * FRAMES;
+    let Some(first) = physical.take_pages(n) else {
+        tracing::warn!(n, "XMemAllocatePhysicalPages: no free 21-bit page-number run left");
+        // SAFETY: checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    };
+    counter_add(&PHYSICAL_BYTES, size);
     for index in 0..n {
         let number = first + index * FRAMES;
         physical.pages.insert(number, Page { section: section.clone(), place: None });
@@ -2416,5 +2473,20 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    #[test]
+    fn free_run_recycles_gaps_within_21bit_page_limit() {
+        assert_eq!(free_run([], 4 * FRAMES), Some(FIRST_PAGE));
+        let gap_end = FIRST_PAGE + 5 * FRAMES;
+        assert_eq!(
+            free_run([FIRST_PAGE, FIRST_PAGE + FRAMES, gap_end], 2 * FRAMES),
+            Some(FIRST_PAGE + 2 * FRAMES)
+        );
+        // Full 21-bit space returns None instead of wrapping.
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE), Some(FIRST_PAGE));
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
+        assert_eq!(free_run([FIRST_PAGE], PAGE_LIMIT - FIRST_PAGE), None);
+        assert_eq!(free_run([PAGE_LIMIT - FRAMES], PAGE_LIMIT - FIRST_PAGE), None);
     }
 }

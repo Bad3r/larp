@@ -316,6 +316,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        Target::ColorPreset => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
+        Target::ColorTemperature => text.trim().parse::<f64>().ok().filter(|v| (-1.0..=1.0).contains(v)),
+        Target::ColorTint => text.trim().parse::<f64>().ok().filter(|v| (-0.5..=0.5).contains(v)),
+        Target::ColorContrast => text.trim().parse::<f64>().ok().filter(|v| (0.5..=1.5).contains(v)),
+        Target::ColorSaturation => text.trim().parse::<f64>().ok().filter(|v| (0.0..=2.0).contains(v)),
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -413,7 +420,11 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
+        Target::ColorTemperature => "a number from -1 to 1".to_owned(),
+        Target::ColorTint => "a number from -0.5 to 0.5".to_owned(),
+        Target::ColorContrast => "a number from 0.5 to 1.5".to_owned(),
+        Target::ColorSaturation => "a number from 0 to 2".to_owned(),
+        Target::ColorPreset | Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -453,6 +464,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::HdrPeakNits => larp_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
+        Target::ColorPreset => larp_gpu::planes::ask_color_preset(value.unwrap_or(0.0) as u32),
+        Target::ColorTemperature => larp_gpu::planes::ask_color_temperature(value.unwrap_or(0.0)),
+        Target::ColorTint => larp_gpu::planes::ask_color_tint(value.unwrap_or(0.0)),
+        Target::ColorContrast => larp_gpu::planes::ask_color_contrast(value.unwrap_or(1.0)),
+        Target::ColorSaturation => larp_gpu::planes::ask_color_saturation(value.unwrap_or(1.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -518,6 +534,11 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
+        Target::ColorPreset
+        | Target::ColorTemperature
+        | Target::ColorTint
+        | Target::ColorContrast
+        | Target::ColorSaturation => larp_gpu::planes::color_grade_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -1109,6 +1130,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::ColorPreset
+            | Target::ColorTemperature
+            | Target::ColorTint
+            | Target::ColorContrast
+            | Target::ColorSaturation
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1164,6 +1190,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::ColorPreset
+            | Target::ColorTemperature
+            | Target::ColorTint
+            | Target::ColorContrast
+            | Target::ColorSaturation
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1877,6 +1908,10 @@ mod tests {
                     Target::Field { .. }
                         | Target::Sharpening
                         | Target::Exposure
+                        | Target::ColorTemperature
+                        | Target::ColorTint
+                        | Target::ColorContrast
+                        | Target::ColorSaturation
                         | Target::SpeakerGain
                 );
                 if named {
@@ -1922,6 +1957,28 @@ mod tests {
             own_env(by_key("language"), "auto"),
             Some(("auto".to_owned(), -1.0))
         );
+
+        let preset = by_key("color_preset");
+        assert_eq!(env_values(preset), "off, neutral, crisp natural, cool, vivid");
+        assert_eq!(own_env(preset, " Crisp Natural "), Some(("Crisp Natural".to_owned(), 2.0)));
+        assert_eq!(own_env(preset, "2"), None);
+
+        for (key, warning, bounds, outside) in [
+            ("color_temperature", "a number from -1 to 1", [-1.0, 1.0], [-1.01, 1.01]),
+            ("color_tint", "a number from -0.5 to 0.5", [-0.5, 0.5], [-0.51, 0.51]),
+            ("color_contrast", "a number from 0.5 to 1.5", [0.5, 1.5], [0.49, 1.51]),
+            ("color_saturation", "a number from 0 to 2", [0.0, 2.0], [-0.01, 2.01]),
+        ] {
+            let def = by_key(key);
+            assert_eq!(env_values(def), warning, "{key}");
+            for bound in bounds {
+                let input = bound.to_string();
+                assert_eq!(own_env(def, &input), Some((input, bound)), "{key}");
+            }
+            for value in outside {
+                assert_eq!(own_env(def, &value.to_string()), None, "{key}: {value}");
+            }
+        }
 
         let gain = by_key("speaker_gain");
         assert_eq!(env_values(gain), "a finite number in dB");

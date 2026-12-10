@@ -164,7 +164,11 @@ impl Shader {
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+                // `LARP_SHADER_SAVE_ONLY=<hash>,<hash>`: only those shaders.
+                let save_this = std::env::var("LARP_SHADER_SAVE_ONLY").ok().is_none_or(|only| {
+                    only.split(',').any(|h| h.trim().eq_ignore_ascii_case(&self.hash))
+                });
+                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE").filter(|_| save_this) {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
@@ -419,6 +423,8 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     };
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
+    } else if let Some(Ok(patched)) = crate::postfx::translate_if_stripped(container, &c, &programs) {
+        patched
     } else {
         crate::shader_cache::host_shader(container)?
     };

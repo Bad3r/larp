@@ -83,7 +83,18 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
+            (
+                "look.section.image",
+                &[
+                    "gamma",
+                    "exposure",
+                    "color_preset",
+                    "color_temperature",
+                    "color_tint",
+                    "color_contrast",
+                    "color_saturation",
+                ],
+            ),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
             ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
