@@ -23,8 +23,8 @@ When running under Wine/Proton via [`linux/run.sh`](../../linux/run.sh), `larp.e
 
 ## PlayStation Icons & Overrides
 
-- **`LARP_DUALSENSE_ICONS=auto|1|0`**: use PlayStation button prompts and controller artwork only when a DualSense or DualShock 4 is connected when the title first loads them (`auto`, default), always (`1`), or never (`0`). A pad plugged in later takes effect at the next start.
-- **`LARP_DUALSENSE_ICONS_PATH=<dir>`**: point to a folder (defaults to `$LARP_LINUX_DATA/data/dualsense-icons`) containing user-supplied `platform.ttpf` and/or `platform_ps5.input_icons.gfx` for full controller artwork/icon replacement. When a converted `.gfx` override is active, `LARP_PROMPTS=auto` skips runtime Scaleform redrawing to avoid double-patching.
+- **`LARP_DUALSENSE_ICONS=auto|1|0`**: load optional custom PlayStation artwork if a DualSense or DualShock 4 is connected when the override is first checked (`auto`, default), load it regardless of the connected pad (`1`), or disable it (`0`). Without a custom movie, stock live prompts can follow a pad plugged in later.
+- **`LARP_DUALSENSE_ICONS_PATH=<dir>`**: point to a folder (defaults to `$LARP_LINUX_DATA/data/dualsense-icons`) containing user-supplied `platform.ttpf` and/or `platform_ps5.input_icons.gfx` for full controller artwork/icon replacement. With a valid `.gfx` override, `LARP_PROMPTS=auto` and `LARP_CONTROLS=auto` use the custom movie with live prompt switching disabled. With fixed controls, the override takes precedence over PlayStation prompts chosen automatically at startup. Explicit `LARP_PROMPTS=playstation`, `keys`, and `xbox` retain their existing behavior.
 
 ## Keyboards, Mice & Generic Gamepads (`SDL3.dll` & `controls.ini`)
 
