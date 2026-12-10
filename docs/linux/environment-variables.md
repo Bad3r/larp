@@ -44,7 +44,7 @@ Set these in `~/.config/larp/linux.env` or in your shell environment. Unrecogniz
 
 ## 2. Linux-Ported & Extended Runtime Variables (`larp.exe`)
 
-All variables below are allowlisted in `linux/run.sh`. Short aliases from `larp-linux` (such as `SONY_PAD`, `PHONE_PHOTO_BACK`, `OWNED_DURABLES`) are mapped automatically to their `LARP_*` counterparts.
+All variables below are allowlisted in `linux/run.sh`. Short aliases from `larp-linux` (such as `SONY_PAD`, `PHONE_PHOTO_BACK`) are mapped automatically to their `LARP_*` counterparts.
 
 ### Input, Sony HID & Audio
 
@@ -80,7 +80,6 @@ All variables below are allowlisted in `linux/run.sh`. Short aliases from `larp-
 | Variable | Values / Default | Description |
 |---|---|---|
 | `LARP_PHONE_PHOTO_BACK` | `0`, `1` (default `1`) | Reads back `960x536` linear `R8G8B8A8_UNORM` render targets so saved Gallery and SMS photos are not black (short alias `PHONE_PHOTO_BACK`). |
-| `LARP_OWNED_DURABLES` | `none`, `<ID1>,<ID2>` | Xbox Store durable add-on IDs reported as licensed offline (short aliases `LARP_OWNED`, `OWNED_DURABLES`). |
 | `LARP_SHADER_REPLACE` | `<dir>`, `0` | Directory containing compiled `.dxil` replacement shaders (`target/shader-replace/` built by `linux/build.sh`; do not point at raw `.hlsl` sources). |
 | `LARP_CACHE_GC` | `0`/`off`/`false`, `1` (default enabled) | Automatically prunes stale pipeline blobs, unused host folders, and old translated shader generations after a complete menu warm-up; set `0` to keep all old entries (short alias `CACHE_GC`). |
 | `LARP_DSTORAGE_STAGING_MB` | `16..512` (`128` in `run.sh`) | DirectStorage staging buffer size in MiB. |
