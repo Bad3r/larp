@@ -265,6 +265,10 @@ fi
 
 GPU_VENDOR="$(larp_detect_gpu)"
 export PROTONPATH="$PROTON_DIR"
+# Proton's steam.exe starts the launch batch (cmd.exe) in a new console, which Wine shows as
+# a window for the whole run. larp.exe writes to the log, never to that console, so Proton
+# starts the batch hidden; windows it opens (the game's) still show. Set it to 0 to see it.
+export PROTON_HIDE_PROCESS_WINDOW="${PROTON_HIDE_PROCESS_WINDOW-1}"
 
 # Steam exports its own WINEDLLOVERRIDES (e.g. dxgi=n) into a non-Steam shortcut. Proton
 # appends its own entries, and Wine takes the last entry for a DLL, but Proton reads an
