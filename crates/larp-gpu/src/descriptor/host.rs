@@ -2658,12 +2658,20 @@ impl<B> Shifts<B> {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
         Self { buffer, card, held }
     }
+}
 
-    #[cfg(all(test, feature = "diagnostics"))]
+#[cfg(all(test, feature = "diagnostics"))]
+impl Shifts {
     pub(super) fn for_test() -> (Self, *mut u32) {
-        let card = Box::leak(vec![0; larp_shader::emit::SLOT_STRIDES_COUNT as usize].into_boxed_slice())
-            .as_mut_ptr();
-        (Self::new(card), card)
+        let bytes = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
+        let (buffer, data) = host()
+            .expect("D3D12 host")
+            .upload_buffer(crate::hostmem::Pool::Bind, bytes)
+            .expect("mapped shift table");
+        // SAFETY: the upload buffer's whole writable mapping.
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        let card = data.cast();
+        (Self::new(buffer, card), card)
     }
 }
 
