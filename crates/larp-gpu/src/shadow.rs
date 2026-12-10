@@ -1649,7 +1649,7 @@ pub(crate) fn let_go_idle() {
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+        let vram_idle_ms = if vram_tight { idle_ms.min(1_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -3753,6 +3753,31 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .collect()
     };
     for shadow in gone {
+        crate::memory::forget_shadow(&shadow);
+        crate::host::retire(shadow);
+    }
+}
+
+/// Releases GPU-owned loose windows overlapping `[start, end)` when the title
+/// gives back an alias pool reservation (`crate::regions::own`).
+pub(crate) fn let_go_owned(start: u64, end: u64) {
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|&(&(s, len), shadow)| shadow.owned && s < end && s.saturating_add(len) > start)
+            .map(|(&k, _)| k)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| {
+                let s = map.remove(&k)?;
+                crate::descriptor::stage::changed(k.0, k.0.saturating_add(k.1));
+                Some(s)
+            })
+            .collect()
+    };
+    for shadow in gone {
+        crate::memory::forget_shadow(&shadow);
         crate::host::retire(shadow);
     }
 }
@@ -3850,6 +3875,7 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
     };
     let any = !gone.is_empty();
     for shadow in gone.into_iter().flatten() {
+        crate::memory::forget_shadow(&shadow);
         crate::host::retire(shadow);
     }
     any
@@ -4132,7 +4158,10 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         resource,
         start,
         crate::descriptor::stage::changed,
-        crate::host::retire,
+        |shadow| {
+            crate::memory::forget_shadow(&shadow);
+            crate::host::retire(shadow);
+        },
     );
 }
 
