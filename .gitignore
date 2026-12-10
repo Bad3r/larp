@@ -1,6 +1,6 @@
 /target
 **/*.rs.bk
-
+.local/
 # Prevent accidental commits of game, Windows, driver, or local runtime files
 *.exe
 *.dll
