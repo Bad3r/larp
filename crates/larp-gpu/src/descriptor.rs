@@ -237,7 +237,8 @@ pub fn view_slot_freeing(handle: u64) {
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
 /// shaders pick by index) is told the slot changed.
 pub fn view_slot_freed(handle: u64) {
-    if let Some((heap, index)) = shader_slot(handle)
+    if !crate::slotfree::active()
+        && let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
         host.buffer_slot_freed(index);
@@ -259,9 +260,11 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
     {
-        mirror_now(handle);
+        host.buffer_slot_freed(index);
+        if host.keeps(index) || host.is_made(index) {
+            mirror_now(handle);
+        }
     }
 }
 
@@ -306,6 +309,21 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     match heap.host.get() {
         Some(Some(host)) => host.unmake_shown(index, handle, texture),
         _ => false,
+    }
+}
+
+/// Visits every shader-visible view heap and its host backing.
+pub(crate) fn for_each_view_heap(mut f: impl FnMut(&Heap, &host::HostHeap)) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, ptr) in heaps.iter() {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` is read-locked
+        // (`Heap::drop` removes the entry under `SHADER_HEAPS.write()`).
+        let heap = unsafe { &*(ptr as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            f(heap, host);
+        }
     }
 }
 

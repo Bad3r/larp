@@ -806,12 +806,11 @@ pub(crate) struct Kept {
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        if let Some(resource) = &self.staged.resource
-            && let Some(heap) = heap()
-        {
-            // Staged::drop publishes the slot to other threads and retires the resource.
-            // Replace the descriptor while we still own both.
-            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+        if let Some(heap) = heap() {
+            // Staged::drop publishes the slot and retires the resource.
+            if let Some(resource) = &self.staged.resource {
+                super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            }
             super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
         }
     }
@@ -2646,21 +2645,29 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 device and its own process for the staging heap"]
     fn retired_slots_clear_the_descriptor_after_the_last_list() {
+        use larp_shader::emit::SHIFT_TEXTURE_UAV;
         use windows::core::Interface;
+
         let device = &crate::host::host().expect("D3D12 host").device;
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 3,
+            NumDescriptors: 4,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             ..Default::default()
         };
-        // SAFETY: the heap has one reserved slot followed by our two staging slots.
+        // SAFETY: the heap has one reserved slot followed by three staging slots.
         let heap_obj: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.unwrap();
         let base = unsafe { heap_obj.GetCPUDescriptorHandleForHeapStart() };
         let step = unsafe { device.GetDescriptorHandleIncrementSize(desc.Type) };
-        use_region(&heap_obj, base.ptr, step, 1, 2, None);
+        let (shifts, card) = super::super::host::Shifts::for_test();
+        use_region(&heap_obj, base.ptr, step, 1, 3, Some(Arc::new(shifts)));
         let heap = heap().unwrap();
         assert!(region_in(&heap_obj));
+        for (index, shift) in [12, 4, 8].into_iter().enumerate() {
+            super::super::host::write_shift(heap.shifts.as_deref(), index as u32, shift);
+        }
+        // SAFETY: the isolated test owns these four slots of the process-lifetime mapping.
+        let read_shifts = || [0, 1, 2, 3].map(|i| unsafe { card.add(i).read_volatile() });
         let buffer = crate::host::host().unwrap().upload_buffer(crate::hostmem::Pool::Bind, 256).unwrap().0;
         let object = buffer.as_raw() as usize;
         let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -2691,12 +2698,23 @@ mod tests {
             range: (0, 256), stamp: 0, resolved: None, why: 0,
         }, Some(buffer.clone()));
         drop(set);
+
+        // Give the real null view creation path the last slot in the small fixture heap.
+        with_mine(|mine| mine.slots.push(2));
+        let Ok(null_texture) = make_kept(View::Unordered(0, 0, None), 0) else {
+            panic!("a null texture UAV was not staged");
+        };
+        assert!(null_texture.staged.resource.is_none());
+        retire(Ended::Kept(null_texture));
+
         assert!(heap.free.lock().unwrap().is_empty());
-        let shown = || [0, 1].map(|slot| crate::shows::shown_object(cpu(heap, slot).ptr));
-        assert_eq!(shown(), [Some(object); 2]);
+        let shown = || [0, 1, 2].map(|slot| crate::shows::shown_object(cpu(heap, slot).ptr));
+        assert_eq!(shown(), [Some(object), Some(object), None]);
+        assert_eq!(read_shifts(), [12, 4, 8, SHIFT_TEXTURE_UAV]);
         live.end();
-        assert_eq!(*heap.free.lock().unwrap(), [0, 1]);
-        assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
+        assert_eq!(*heap.free.lock().unwrap(), [0, 1, 2]);
+        assert_eq!(shown(), [None; 3], "free staging slots still show a resource");
+        assert_eq!(read_shifts(), [12, 0, 0, 0]);
     }
 
     fn init_page(table: &Table, page_idx: usize) {
