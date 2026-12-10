@@ -306,6 +306,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             let key = output_size_alias(&text);
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
         }
+        // A gain in dB.
+        Target::SpeakerGain => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -368,6 +370,7 @@ fn env_values(s: &Setting) -> String {
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
         }
+        Target::SpeakerGain => "a finite number in dB".to_owned(),
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPerson => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv => "on, off, 1, 0, true, false, yes, no".to_owned(),
@@ -396,6 +399,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::SpeakerGain => larp_loader::haptics::ask_speaker_gain(value.map(|v| v as f32)),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
@@ -452,6 +456,7 @@ fn ours_status(target: Target) -> String {
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::SpeakerGain => larp_loader::haptics::speaker_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
@@ -1024,6 +1029,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::SpeakerGain
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language => None,
@@ -1070,6 +1076,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::SpeakerGain
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language => {}
@@ -1471,15 +1478,20 @@ mod tests {
         {
             let listed = env_values(def);
             for c in def.choices {
-                assert!(
-                    own_env(def, c.text).is_some(),
-                    "{}: {} not taken",
-                    def.key,
+                let gain;
+                let input = if def.target == Target::SpeakerGain {
+                    gain = c.value.to_string();
+                    &gain
+                } else {
                     c.text
-                );
+                };
+                assert!(own_env(def, input).is_some(), "{}: {input} not taken", def.key);
                 let named = !matches!(
                     def.target,
-                    Target::Field { .. } | Target::Sharpening | Target::Exposure
+                    Target::Field { .. }
+                        | Target::Sharpening
+                        | Target::Exposure
+                        | Target::SpeakerGain
                 );
                 if named {
                     assert!(
@@ -1524,6 +1536,14 @@ mod tests {
             own_env(by_key("language"), "auto"),
             Some(("auto".to_owned(), -1.0))
         );
+
+        let gain = by_key("speaker_gain");
+        assert_eq!(env_values(gain), "a finite number in dB");
+        assert_eq!(own_env(gain, " -3.5 "), Some(("-3.5".to_owned(), -3.5)));
+        assert_eq!(own_env(gain, "25"), Some(("25".to_owned(), 25.0)));
+        for rejected in ["4 dB", "NaN", "inf", "-inf"] {
+            assert_eq!(own_env(gain, rejected), None, "speaker_gain: {rejected}");
+        }
     }
 
     fn opt_with_title(key: &str, title: f64) -> Opt {
