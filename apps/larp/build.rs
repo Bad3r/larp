@@ -139,8 +139,16 @@ fn checkout(repo: &Path) -> Option<String> {
     Some(if dirty { format!("{commit}-dirty") } else { commit })
 }
 
+/// The checkout's root, read when the script runs. `env!` would bake in the
+/// path the script was compiled at, and cargo keeps a compiled build script
+/// across a move of the checkout, so a moved tree would read the old one.
+fn repo_root() -> PathBuf {
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR for build scripts");
+    PathBuf::from(manifest).join("..").join("..")
+}
+
 fn stamp() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let repo = repo_root();
     for path in SOURCE {
         println!("cargo:rerun-if-changed={}", repo.join(path).display());
     }
@@ -274,7 +282,7 @@ fn parallel_jobs() -> usize {
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let repo = repo_root();
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
