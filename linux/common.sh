@@ -686,7 +686,7 @@ larp_cache_dir() {
 
 # Every file of the checkout that flake.nix reads, itself included. All of
 # them sit in the root of the checkout.
-LARP_NIX_FLAKE_FILES=(flake.nix flake.lock)
+LARP_NIX_FLAKE_FILES=(flake.nix flake.lock rust-toolchain.toml)
 
 # Percent-encodes a path for use in a `path:` flake reference, which is a URL:
 # a space, `#`, `?` or `%` in it would otherwise be misread or rejected.
