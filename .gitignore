@@ -19,6 +19,7 @@ __pycache__/
 .xwin-cache/
 linux.env
 *.local.env
+*.local.json
 
 # Local devenv / direnv state
 .devenv*
