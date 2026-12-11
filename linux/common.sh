@@ -41,11 +41,32 @@ larp_to_wine_path() {
   printf 'Z:%s\n' "${abs//\//\\}"
 }
 
+larp_cmd_quote() {
+  local s="$1"
+  local escaped trailing
+  if [[ "$s" == *\"* || "$s" == *$'\n'* || "$s" == *$'\r'* ]]; then
+    printf 'error: argument cannot contain double quotes or newlines for cmd.exe batch launch: %s\n' "$s" >&2
+    return 1
+  fi
+  escaped="${s//%/%%}"
+  # Double trailing backslashes so Windows CommandLineToArgvW does not treat \" as an escaped quote.
+  if [[ "$escaped" =~ (\\+)$ ]]; then
+    trailing="${BASH_REMATCH[1]}"
+    escaped+="$trailing"
+  fi
+  printf '"%s"\n' "$escaped"
+}
+
+larp_config_path() {
+  printf '%s\n' "${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
+}
+
 # Sources linux.env (variables already set in the environment keep their
 # values), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE where they are still
 # unset. One function, so that a `declare` in linux.env reaches the defaults.
 larp_load_dirs() {
-  local cfg="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
+  local cfg
+  cfg="$(larp_config_path)"
   local -a saved_names=()
   local -A saved_vals=()
   local var
@@ -57,7 +78,28 @@ larp_load_dirs() {
       saved_names+=("$var")
       saved_vals["$var"]="${!var}"
     fi
-  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL AMD_VULKAN_ICD VK_DRIVER_FILES VK_ICD_FILENAMES)
+  done < <(
+    compgen -e LARP_ || true
+    printf '%s\n' \
+      WINEPREFIX PROTONPATH GAMEID \
+      RADV_EXPERIMENTAL VK_DRIVER_FILES VK_ICD_FILENAMES \
+      PRESSURE_VESSEL_FILESYSTEMS_RW \
+      VCREDIST_ACCEPT_LICENSE VCREDIST_VERSION VCREDIST_SHA256 VCREDIST_URL VCREDIST_DIR \
+      DXIL_ACCEPT_LICENSE DXIL_DLL \
+      DBGHELP_ACCEPT_LICENSE DBGENG_VERSION DBGENG_SHA256 DBGENG_URL DBGHELP_DLL \
+      PIX_ACCEPT_LICENSE PIX_VERSION PIX_SHA256 PIX_URL PIX_DIR \
+      DEBUG_DLLS_ACCEPT_LICENSE \
+      DLSS_ACCEPT_LICENSE DLSS_VERSION DLSS_SHA256 DLSS_URL DLSS_BASE_URL DLSSG_SHA256 DLSSD_SHA256 \
+      FSR_ACCEPT_LICENSE FSR_VERSION FSR_BASE_URL FSR_LOADER_SHA256 FSR_UPSCALER_SHA256 FSR_FRAMEGEN_SHA256 \
+      STREAMLINE_ACCEPT_LICENSE STREAMLINE_VERSION STREAMLINE_ASSET STREAMLINE_URL STREAMLINE_SHA256 \
+      SDL_JOYSTICK_DISABLE_UDEV VKD3D_CONFIG VKD3D_FORCE_WAVE32 GLIBC_TUNABLES DISABLE_LSFGVK WINEDLLOVERRIDES \
+      PROTON_FORCE_NVAPI VKD3D_FILTER_DEVICE_NAME DXVK_FILTER_DEVICE_NAME AMD_VULKAN_ICD \
+      __GL_SHADER_DISK_CACHE __GL_SHADER_DISK_CACHE_SKIP_CLEANUP __GL_SHADER_DISK_CACHE_PATH \
+      SONY_PAD DUALSENSE_RUMBLE RUMBLE_GAIN HAPTICS_GAIN_DB HAPTICS_LOG \
+      SPEAKER SPEAKER_GAIN_DB SPEAKER_SCANNER PAD_EFFECTS_LOG \
+      DUALSENSE_ICONS DUALSENSE_ICONS_PATH PHONE_PHOTO_BACK \
+      FRAME_RATE SHADER_OPT MESH_EDGE_FLAGS TRANSFER_STATS CACHE_GC
+  )
 
   if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
     local allexport_was=0
@@ -333,6 +375,15 @@ larp_find_fsr4_proton() {
   )
   return 1
 }
+# Steam's numbered Proton releases, newest version first, then the named
+# builds (Hotfix and the like). Plain sort -r puts 9.0 before 10.0.
+larp_sort_proton_dirs() {
+  local -a dirs=()
+  mapfile -t dirs
+  [[ "${#dirs[@]}" -gt 0 ]] || return 0
+  printf '%s\n' "${dirs[@]}" | grep -E '/Proton [0-9]' | sort -rV || true
+  printf '%s\n' "${dirs[@]}" | grep -Ev '/Proton [0-9]' | sort -r || true
+}
 
 larp_find_proton() {
   if [[ -n "${PROTONPATH:-}" ]]; then
@@ -416,7 +467,7 @@ larp_find_proton() {
         printf '%s\n' "$cand"
         return 0
       fi
-    done < <(compgen -G "$root/steamapps/common/Proton *" 2>/dev/null | sort -Vr)
+    done < <(larp_sort_proton_dirs < <(compgen -G "$root/steamapps/common/Proton *" 2>/dev/null))
 
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
@@ -579,16 +630,182 @@ larp_wine_system32_dir() {
   printf '%s/pfx/drive_c/windows/system32\n' "$WINEPREFIX"
 }
 
-larp_has_native_d3dcompiler() {
-  local dll size
-  dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
-  [[ -f "$dll" ]] || return 1
-  if command -v stat >/dev/null 2>&1; then
-    size="$(stat -c '%s' "$dll" 2>/dev/null || echo 0)"
+larp_is_pe64() {
+  local f="$1" mz off machine
+  [[ -f "$f" ]] || return 1
+  mz="$(od -An -tx2 -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [[ "$mz" == "5a4d" ]] || return 1
+  off="$(od -An -tu4 -j60 -N4 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [[ "$off" =~ ^[0-9]+$ ]] || return 1
+  [[ "$(od -An -tx1 -j"$off" -N4 -- "$f" 2>/dev/null | tr -d ' \n')" == "50450000" ]] || return 1
+  machine="$(od -An -tx2 -j$((off + 4)) -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
+  [[ "$machine" == "8664" ]]
+}
+
+larp_is_wine_builtin() {
+  head -c 128 -- "$1" 2>/dev/null | grep -aqE 'Wine (builtin|placeholder) DLL'
+}
+
+larp_sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
   else
-    size="$(wc -c < "$dll" 2>/dev/null || echo 0)"
+    return 1
   fi
-  [[ "$size" -ge 1000000 ]]
+}
+
+larp_install_if_changed() {
+  local src="$1" dst="$2" required="${3:-0}" tmp
+  if [[ ! -f "$src" ]]; then
+    if [[ "$required" == "1" ]]; then
+      printf 'error: required file missing: %s\n' "$src" >&2
+      return 1
+    fi
+    return 0
+  fi
+  if [[ -f "$dst" && ! -L "$dst" ]] && cmp -s "$src" "$dst"; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$dst")"
+  tmp="$(mktemp "${dst}.tmp.XXXXXX")"
+  if install -m 0644 "$src" "$tmp" && mv -fT "$tmp" "$dst"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  printf 'error: failed to install %s -> %s\n' "$src" "$dst" >&2
+  return 1
+}
+
+larp_has_native_sys32_dll() {
+  local dll
+  dll="$(larp_wine_system32_dir)/$1"
+  larp_is_pe64 "$dll" && ! larp_is_wine_builtin "$dll"
+}
+
+larp_has_native_d3dcompiler() {
+  larp_has_native_sys32_dll d3dcompiler_47.dll
+}
+
+larp_vcredist_dlls() {
+  printf '%s\n' \
+    vcruntime140.dll \
+    vcruntime140_1.dll \
+    msvcp140.dll \
+    msvcp140_1.dll \
+    msvcp140_2.dll \
+    msvcp140_atomic_wait.dll \
+    msvcp140_codecvt_ids.dll \
+    concrt140.dll \
+    vcomp140.dll \
+    vccorlib140.dll
+}
+
+larp_has_native_vcredist() {
+  local dll
+  while IFS= read -r dll; do
+    larp_has_native_sys32_dll "$dll" || return 1
+  done < <(larp_vcredist_dlls)
+}
+
+larp_upsert_wine_dll_override() {
+  local reg_file="$1" dll_base="$2" mode="$3" tmp
+  [[ -f "$reg_file" ]] || return 1
+  tmp="$(mktemp "${reg_file}.tmp.XXXXXX")"
+  if command -v python3 >/dev/null 2>&1; then
+    if python3 - "$reg_file" "$dll_base" "$mode" "$tmp" <<'PY'
+import sys
+
+reg_path, dll_base, mode, tmp_path = sys.argv[1:5]
+raw = open(reg_path, "rb").read()
+nl = "\r\n" if b"\r\n" in raw else "\n"
+lines = raw.decode("utf-8", errors="surrogateescape").splitlines()
+target = f'"{dll_base}"="{mode}"'
+prefix = f'"{dll_base}"='
+out = []
+in_sec = False
+found_sec = False
+written = False
+
+for line in lines:
+    if line.startswith("[Software\\\\Wine\\\\DllOverrides]"):
+        in_sec = True
+        found_sec = True
+        out.append(line)
+        continue
+    if in_sec and line.startswith("["):
+        if not written:
+            out.append(target)
+            written = True
+        in_sec = False
+    if in_sec:
+        if line.startswith(prefix):
+            if not written:
+                out.append(target)
+                written = True
+            continue
+        if not written and line.startswith('"') and line > prefix:
+            out.append(target)
+            written = True
+    out.append(line)
+
+if in_sec and not written:
+    out.append(target)
+    written = True
+
+if not found_sec:
+    if out and out[-1] != "":
+        out.append("")
+    out.append("[Software\\\\Wine\\\\DllOverrides]")
+    out.append(target)
+
+open(tmp_path, "wb").write((nl.join(out) + nl).encode("utf-8", errors="surrogateescape"))
+PY
+    then
+      chmod 0644 "$tmp" 2>/dev/null || true
+      mv -fT "$tmp" "$reg_file"
+      return 0
+    fi
+    rm -f "$tmp"
+    return 1
+  fi
+
+  if awk -v key="$dll_base" -v mode="$mode" '
+    BEGIN {
+      in_sec = 0; found_sec = 0; written = 0;
+      target = "\"" key "\"=\"" mode "\"";
+      prefix = "\"" key "\"=";
+    }
+    /^\x5bSoftware\\\\Wine\\\\DllOverrides\x5d/ {
+      in_sec = 1; found_sec = 1; print; next;
+    }
+    in_sec && /^\x5b/ {
+      if (!written) { print target; written = 1; }
+      in_sec = 0;
+    }
+    in_sec {
+      if (index($0, prefix) == 1) {
+        if (!written) { print target; written = 1; }
+        next;
+      }
+    }
+    { print }
+    END {
+      if (in_sec && !written) { print target; }
+      else if (!found_sec) {
+        print "";
+        print "[Software\\\\Wine\\\\DllOverrides]";
+        print target;
+      }
+    }
+  ' "$reg_file" > "$tmp"; then
+    chmod 0644 "$tmp" 2>/dev/null || true
+    mv -fT "$tmp" "$reg_file"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
 }
 # Whether the prefix's user.reg (arg 1) reports Windows 11 to larp.exe (Wine's per-program
 # AppDefaults "Version"), as linux/run.sh sets it on AMD for FSR frame generation.
@@ -627,11 +844,21 @@ larp_find_nvidia_wine_dir() {
 
 larp_collect_pv_paths() {
   local -a raw_paths=()
-  local item existing target parent
+  local -A seen=()
+  local -a filtered=()
+  local item existing target parent p
+  local share_home=1 home_abs
 
+  # Preserve caller-provided PRESSURE_VESSEL_FILESYSTEMS_RW entries without filtering.
   if [[ -n "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" ]]; then
     IFS=':' read -r -a existing <<< "$PRESSURE_VESSEL_FILESYSTEMS_RW"
-    raw_paths+=("${existing[@]}")
+    for p in "${existing[@]}"; do
+      [[ -n "$p" && "$p" != *:* ]] || continue
+      if [[ -z "${seen[$p]:-}" ]]; then
+        seen["$p"]=1
+        filtered+=("$p")
+      fi
+    done
   fi
 
   for item in "$@"; do
@@ -653,13 +880,22 @@ larp_collect_pv_paths() {
     fi
   done
 
-  local -A seen=()
-  local -a filtered=()
-  local p
+  # pressure-vessel (steamrt4) already shares $HOME (under default --share-home) and /tmp,
+  # so PRESSURE_VESSEL_FILESYSTEMS_RW is intentionally empty for the default layout.
+  if [[ "${PRESSURE_VESSEL_SHARE_HOME:-1}" == "0" || -n "${PRESSURE_VESSEL_HOME:-}" ]]; then
+    share_home=0
+  fi
+  home_abs="$(larp_abspath "$HOME")"
+
   for p in "${raw_paths[@]}"; do
     [[ -n "$p" && "$p" != *:* ]] || continue
+    if [[ "$share_home" -eq 1 && ( "$p" == "$home_abs" || "$p" == "$home_abs/"* ) ]]; then
+      continue
+    fi
     case "$p" in
-      /|/home|/home/*|/tmp|/tmp/*|/usr|/usr/*|/var|/var/*|/etc|/etc/*|/run|/run/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/nix|/nix/*)
+      /run/media|/run/media/*)
+        ;;
+      /|/tmp|/tmp/*|/usr|/usr/*|/var|/var/*|/etc|/etc/*|/run|/run/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/nix|/nix/*)
         continue
         ;;
     esac
