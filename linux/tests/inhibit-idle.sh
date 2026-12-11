@@ -46,7 +46,8 @@ assert_eq() {
 BIN="$WORK/bin"
 mkdir -p "$BIN"
 for tool in bash env dirname basename mkdir mktemp rm sed tr realpath cat sleep \
-  nproc tail head cut grep awk uname id ls date find sort seq touch pkill wc; do
+  nproc tail head cut grep awk uname id ls date find sort seq touch pkill wc \
+  ln mv cmp od sha256sum; do
   path="$(command -v "$tool" 2>/dev/null || true)"
   [[ "$path" == /* ]] && ln -s "$path" "$BIN/$tool"
 done

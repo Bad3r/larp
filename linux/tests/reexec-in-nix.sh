@@ -167,6 +167,13 @@ assert_eq "unchanged flake: the same copy is used" \
   "$FIRST_COPY" "$(logged log-unchanged flake-dir)"
 assert_eq "unchanged flake: nothing is copied" "" "$(logged log-unchanged cp)"
 
+# The flake reads rust-toolchain.toml beside it (rust-overlay), so the copy holds it too.
+printf '[toolchain]\nchannel = "1.0.0"\n' > "$CHECKOUT/rust-toolchain.toml"
+out="$(reexec "$CHECKOUT" log-toolchain)"
+assert_eq "rust-toolchain.toml: it reaches the flake's copy" \
+  "./flake.lock ./flake.nix ./rust-toolchain.toml" "$(logged_files log-toolchain)"
+rm -f "$CHECKOUT/rust-toolchain.toml"
+
 # flake.nix changed since the last run.
 FIRST_FLAKE="$(cat "$CHECKOUT/flake.nix")"
 printf '{ outputs = { self }: { changed = true; }; }\n' > "$CHECKOUT/flake.nix"
