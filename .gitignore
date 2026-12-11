@@ -8,6 +8,8 @@ __pycache__/
 # Prevent accidental commits of game, Windows, driver, or local runtime files
 *.exe
 *.dll
+# The patched vkd3d-proton build linux/run.sh installs on AMD (docs/linux.md).
+!linux/vkd3d-proton/*.dll
 *.rpf
 *.xvd
 *.dxil
